@@ -36,6 +36,9 @@ export class VoiceGuard {
     this.joinInFlight = false;
     this.lastJoinAttemptAt = 0;
     this.stopping = false;
+    this.lastSubscriptionRefreshAt = 0;
+    this.lastTargetVoiceStateCount = 0;
+    this.lastTargetMemberCount = 0;
     this.auditFile = path.join(config.logsDir, 'audit-log.jsonl');
     this.settingsStore = new SettingsStore(path.join(config.dataDir, 'settings.json'), {
       recordingEnabled: config.recordingEnabled,
@@ -144,6 +147,11 @@ export class VoiceGuard {
         )
         .addSubcommand((subcommand) =>
           subcommand
+            .setName('ses-yenile')
+            .setDescription(signedDescription('Ses dinleme altyapisini yeniden baslatir'))
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
             .setName('son10-kaydet')
             .setDescription(signedDescription('Son kayit tamponunu WAV dosyasi olarak kaydeder'))
             .addIntegerOption((option) =>
@@ -240,6 +248,7 @@ export class VoiceGuard {
 
       this.wireConnection(this.connection);
       await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs);
+      await this.ensureBotCanHear('join-ready');
       await this.refreshVoiceSubscriptions(`join-${reason}`);
 
       await this.sendLog({
@@ -375,24 +384,55 @@ export class VoiceGuard {
   async refreshVoiceSubscriptions(reason = 'manual') {
     if (!this.connection || this.connection.state.status !== VoiceConnectionStatus.Ready) return;
 
-    const channel = await this.getTargetVoiceChannelFromCacheOrFetch().catch(() => null);
-    if (!channel?.members) return;
+    const guild = this.client.guilds.cache.get(this.config.guildId) || await this.client.guilds.fetch(this.config.guildId).catch(() => null);
+    if (!guild) return;
 
-    for (const [userId, member] of channel.members.entries()) {
-      if (member.user.bot) continue;
+    const targetUserIds = new Set();
+    for (const [userId, voiceState] of guild.voiceStates.cache.entries()) {
+      if (voiceState.channelId === this.config.voiceChannelId && userId !== this.client.user.id) {
+        targetUserIds.add(userId);
+      }
+    }
+
+    const channel = guild.channels.cache.get(this.config.voiceChannelId) || await guild.channels.fetch(this.config.voiceChannelId).catch(() => null);
+    if (channel?.members) {
+      for (const [userId, member] of channel.members.entries()) {
+        if (!member.user.bot && userId !== this.client.user.id) {
+          targetUserIds.add(userId);
+        }
+      }
+      this.lastTargetMemberCount = channel.members.filter((member) => !member.user.bot).size;
+    }
+
+    this.lastSubscriptionRefreshAt = Date.now();
+    this.lastTargetVoiceStateCount = targetUserIds.size;
+
+    for (const userId of targetUserIds) {
       this.ensureAudioSubscription(userId, reason);
     }
 
     for (const userId of [...this.subscriptions.keys()]) {
-      if (!channel.members.has(userId)) {
+      if (!targetUserIds.has(userId)) {
         this.removeAudioSubscription(userId, 'left-target-channel');
       }
     }
   }
 
-  async getTargetVoiceChannelFromCacheOrFetch() {
-    const guild = this.client.guilds.cache.get(this.config.guildId) || await this.client.guilds.fetch(this.config.guildId);
-    return guild.channels.cache.get(this.config.voiceChannelId) || await guild.channels.fetch(this.config.voiceChannelId);
+  async ensureBotCanHear(reason = 'manual') {
+    const guild = this.client.guilds.cache.get(this.config.guildId) || await this.client.guilds.fetch(this.config.guildId).catch(() => null);
+    const member = guild?.members.me || await guild?.members.fetchMe().catch(() => null);
+    if (!member?.voice) return;
+
+    if (member.voice.serverDeaf) {
+      await member.voice.setDeaf(false, `Voice Guard: ses almak icin deaf kaldirildi (${reason})`).catch((error) => {
+        console.warn(`[voice:self-deaf] Server deaf kaldirilamadi: ${error.message}`);
+      });
+    }
+
+    if (member.voice.selfDeaf) {
+      console.warn('[voice:self-deaf] Bot self-deaf gorunuyor, hedef odaya yeniden baglanacak.');
+      this.scheduleRejoin(`self-deaf-${reason}`);
+    }
   }
 
   ensureAudioSubscription(userId, reason = 'manual') {
@@ -401,7 +441,8 @@ export class VoiceGuard {
 
     const audioStream = this.connection.receiver.subscribe(userId, {
       end: {
-        behavior: EndBehaviorType.Manual
+        behavior: EndBehaviorType.AfterInactivity,
+        duration: 10000
       }
     });
     const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
@@ -632,6 +673,19 @@ export class VoiceGuard {
     if (newState.guild.id !== this.config.guildId) return;
 
     if (newState.id === this.client.user.id) {
+      if (newState.channelId === this.config.voiceChannelId) {
+        if (newState.serverDeaf || newState.selfDeaf) {
+          await this.sendLog({
+            type: 'bot_deaf_detected',
+            title: 'Bot deaf durumunda',
+            description: `server deaf: ${formatOnOff(newState.serverDeaf)}, self deaf: ${formatOnOff(newState.selfDeaf)}. Ses almak icin duzeltiliyor.`,
+            color: 0xf59e0b
+          }).catch(() => null);
+          await this.ensureBotCanHear('voice-state-update');
+        }
+        await this.refreshVoiceSubscriptions('bot-voice-state-update');
+      }
+
       if (newState.channelId && newState.channelId !== this.config.voiceChannelId) {
         await this.sendLog({
           type: 'bot_moved',
@@ -742,6 +796,15 @@ export class VoiceGuard {
         return;
       }
 
+      if (subcommand === 'ses-yenile') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        this.clearSubscriptions();
+        await this.ensureBotCanHear('slash-ses-yenile');
+        await this.refreshVoiceSubscriptions('slash-ses-yenile');
+        await interaction.editReply(`Ses dinleme altyapisi yenilendi. Dinlenen kisi: ${this.subscriptions.size}, odadaki ses state: ${this.lastTargetVoiceStateCount}`);
+        return;
+      }
+
       if (subcommand === 'son10-kaydet') {
         await this.handleSaveLast10(interaction);
         return;
@@ -806,10 +869,13 @@ export class VoiceGuard {
         { name: 'Kayit', value: recorderStats.enabled ? 'aktif' : 'kapali', inline: true },
         { name: 'Tampon', value: `${Math.round(recorderStats.bufferedSeconds / 60)} dk / ${recorderStats.maxMinutes} dk`, inline: true },
         { name: 'Dinlenen kisi', value: `${this.subscriptions.size} kullanici`, inline: true },
+        { name: 'Oda ses state', value: `${this.lastTargetVoiceStateCount} kisi`, inline: true },
+        { name: 'Kanal member cache', value: `${this.lastTargetMemberCount} kisi`, inline: true },
         { name: 'Mute listesi', value: `${this.activeMuted.size} kullanici`, inline: true },
         { name: 'Gelen PCM', value: `${formatBytes(recorderStats.totalPcmBytes)} / ${recorderStats.totalInputChunks} parca`, inline: true },
         { name: 'Gercek ses', value: `${recorderStats.audioSeconds} sn | peak ${recorderStats.peakRms.toFixed(3)}`, inline: true },
         { name: 'Son ses', value: formatTimestampAgo(recorderStats.lastAudioAt), inline: true },
+        { name: 'Son dinleme yenileme', value: formatTimestampAgo(this.lastSubscriptionRefreshAt), inline: true },
         { name: 'Anlik seviyeler', value: activeLevels.slice(0, 1024), inline: false }
       )
       .setFooter({ text: SIGNATURE })
@@ -830,6 +896,7 @@ export class VoiceGuard {
       .addFields(
         { name: '/koruma durum', value: 'Baglanti, kayit tamponu, esik ve anlik ses seviyelerini gosterir.' },
         { name: '/koruma baglan', value: 'Botu sabit hedef ses kanalina tekrar baglar.' },
+        { name: '/koruma ses-yenile', value: 'Ses dinleme altyapisini yeniden baslatir.' },
         { name: '/koruma son10-kaydet dakika:10', value: 'Son kayit tamponunu WAV dosyasi olarak kaydeder.' },
         { name: '/koruma kayit aktif:true/false', value: 'Son 10 dakika kayit tamponunu acar veya kapatir.' },
         { name: '/koruma ses-esigi deger:0.18', value: 'Yuksek ses mute esigini ayarlar.' },

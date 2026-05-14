@@ -19,7 +19,7 @@ const client = new Client({
 
 const guard = new VoiceGuard(client, config);
 
-console.log('[build] creep-voiceguard v1.0.2 | manual-audio-subscriptions aktif');
+console.log('[build] creep-voiceguard v1.0.3 | voice-state-audio-receiver aktif');
 
 guard.start().catch((error) => {
   console.error('[fatal]', error);

@@ -53,6 +53,7 @@ Bot acilinca sunucuda `/koruma` ve `/yardim` komutlarini otomatik kaydeder.
 
 - `/koruma durum` guard durumunu ve anlik ses seviyelerini gosterir.
 - `/koruma baglan` botu hedef ses kanalina tekrar baglar.
+- `/koruma ses-yenile` ses dinleme altyapisini yeniden baslatir.
 - `/koruma son10-kaydet dakika:10` son kayit tamponunu `recordings/` icine WAV olarak kaydeder.
 - `/koruma kayit aktif:true/false` kayit tamponunu acar veya kapatir.
 - `/koruma ses-esigi deger:0.18` yuksek ses esigini degistirir.
@@ -87,6 +88,7 @@ Burada `Gelen PCM`, `Gercek ses` ve `Son ses` alanlarina bak.
 
 - `Gelen PCM` 0 ise bot ses paketlerini alamiyor demektir. Botun kanalda self-deaf olmadigindan ve ses kanalini duyabildiginden emin ol.
 - `Dinlenen kisi` 0 ise bot hedef odadaki kullanicilere audio subscription acamamistir; botu `/koruma baglan` ile tekrar baglat veya PM2 restart at.
+- `Oda ses state` 0 ise bot Discord'dan hedef odadaki voice state bilgisini alamiyordur; botun kodunda `GuildVoiceStates` intent vardir, Developer Portal'da ekstra privileged intent gerekmez.
 - `Gelen PCM` artiyor ama `Gercek ses` 0 ise kanalda gercek ses yoktur veya herkes cok kisik/sessizdir.
 - `Gercek ses` artiyorsa `/koruma son10-kaydet dakika:10` dosyayi sesli cikarmalidir.
 

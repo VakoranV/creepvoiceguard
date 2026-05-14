@@ -1,6 +1,6 @@
 {
   "name": "creep-voiceguard",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Discord voice guard bot with loudness moderation and rolling voice recording.",
   "type": "module",
   "main": "src/index.js",
