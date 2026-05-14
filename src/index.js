@@ -13,13 +13,14 @@ if (missing.length > 0) {
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildVoiceStates
   ]
 });
 
 const guard = new VoiceGuard(client, config);
 
-console.log('[build] creep-voiceguard v1.0.3 | voice-state-audio-receiver aktif');
+console.log('[build] creep-voiceguard v1.0.4 | stable-voice-receiver aktif');
 
 guard.start().catch((error) => {
   console.error('[fatal]', error);

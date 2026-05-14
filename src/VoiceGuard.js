@@ -39,6 +39,19 @@ export class VoiceGuard {
     this.lastSubscriptionRefreshAt = 0;
     this.lastTargetVoiceStateCount = 0;
     this.lastTargetMemberCount = 0;
+    this.lastBotVoiceChannelId = null;
+    this.lastBotServerDeaf = false;
+    this.lastBotSelfDeaf = false;
+    this.lastJoinFailure = '';
+    this.targetVoiceUsers = new Map();
+    this.wiredConnections = new WeakSet();
+    this.receiverDebug = {
+      speakingStarts: 0,
+      ssrcCreates: 0,
+      ssrcUpdates: 0,
+      lastSpeakingAt: 0,
+      lastSsrcAt: 0
+    };
     this.auditFile = path.join(config.logsDir, 'audit-log.jsonl');
     this.settingsStore = new SettingsStore(path.join(config.dataDir, 'settings.json'), {
       recordingEnabled: config.recordingEnabled,
@@ -232,9 +245,19 @@ export class VoiceGuard {
 
     try {
       const { guild, channel } = await this.fetchTargetVoiceChannel();
-
       const existing = getVoiceConnection(guild.id);
-      if (existing) {
+      const botVoiceState = guild.voiceStates.cache.get(this.client.user.id);
+
+      if (existing && existing.state.status !== VoiceConnectionStatus.Destroyed) {
+        this.connection = existing;
+        this.wireConnection(existing);
+
+        if (botVoiceState?.channelId === channel.id) {
+          await this.ensureBotCanHear(`reuse-${reason}`);
+          await this.refreshVoiceSubscriptions(`reuse-${reason}`);
+          return existing;
+        }
+
         existing.destroy();
       }
 
@@ -247,7 +270,10 @@ export class VoiceGuard {
       });
 
       this.wireConnection(this.connection);
-      await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs);
+      await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs).catch((error) => {
+        this.lastJoinFailure = normalizeErrorMessage(error);
+        console.warn(`[voice:join-wait] ${this.lastJoinFailure} | baglanti korunuyor, cik-gir yapilmiyor`);
+      });
       await this.ensureBotCanHear('join-ready');
       await this.refreshVoiceSubscriptions(`join-${reason}`);
 
@@ -266,10 +292,15 @@ export class VoiceGuard {
 
   async handleJoinFailure(reason, error) {
     const message = normalizeErrorMessage(error);
+    this.lastJoinFailure = message;
     console.warn(`[voice:join-failed] ${reason}: ${message}`);
 
-    if (this.connection) {
-      this.connection.destroy();
+    if (await this.isBotInTargetChannel()) {
+      await this.refreshVoiceSubscriptions(`join-failed-but-in-channel-${reason}`);
+      return;
+    }
+
+    if (this.connection?.state?.status === VoiceConnectionStatus.Destroyed) {
       this.connection = null;
     }
 
@@ -289,7 +320,24 @@ export class VoiceGuard {
   }
 
   wireConnection(connection) {
-    connection.receiver.speaking.on('start', (userId) => this.ensureAudioSubscription(userId, 'speaking-start'));
+    if (this.wiredConnections.has(connection)) return;
+    this.wiredConnections.add(connection);
+
+    connection.receiver.speaking.on('start', (userId) => {
+      this.receiverDebug.speakingStarts += 1;
+      this.receiverDebug.lastSpeakingAt = Date.now();
+      this.ensureAudioSubscription(userId, 'speaking-start');
+    });
+    connection.receiver.ssrcMap.on('create', (data) => {
+      this.receiverDebug.ssrcCreates += 1;
+      this.receiverDebug.lastSsrcAt = Date.now();
+      if (data?.userId) this.ensureAudioSubscription(data.userId, 'ssrc-create');
+    });
+    connection.receiver.ssrcMap.on('update', (_oldData, data) => {
+      this.receiverDebug.ssrcUpdates += 1;
+      this.receiverDebug.lastSsrcAt = Date.now();
+      if (data?.userId) this.ensureAudioSubscription(data.userId, 'ssrc-update');
+    });
 
     connection.on(VoiceConnectionStatus.Ready, () => {
       console.log('[voice] Baglanti hazir.');
@@ -305,10 +353,12 @@ export class VoiceGuard {
         ]);
       } catch {
         if (this.connection === connection) {
-          this.connection = null;
+          await this.ensureBotCanHear('disconnect-wait');
+          await this.refreshVoiceSubscriptions('disconnect-wait');
         }
-        connection.destroy();
-        this.scheduleRejoin('disconnect');
+        if (!(await this.isBotInTargetChannel())) {
+          this.scheduleRejoin('disconnect');
+        }
       }
     });
 
@@ -317,7 +367,7 @@ export class VoiceGuard {
       if (this.connection === connection) {
         this.connection = null;
       }
-      if (!this.stopping && !this.joinInFlight) {
+      if (!this.stopping && !this.joinInFlight && !this.lastBotVoiceChannelId) {
         this.scheduleRejoin('connection-destroyed');
       }
     });
@@ -351,6 +401,14 @@ export class VoiceGuard {
 
   async ensureConnected() {
     if (!this.client.isReady()) return;
+    await this.updateBotVoiceSnapshot();
+
+    if (this.lastBotVoiceChannelId === this.config.voiceChannelId) {
+      await this.ensureBotCanHear('health-in-target');
+      await this.refreshVoiceSubscriptions('health-in-target');
+      return;
+    }
+
     const status = this.connection?.state?.status;
     if (status === VoiceConnectionStatus.Ready) return;
 
@@ -364,6 +422,9 @@ export class VoiceGuard {
   }
 
   scheduleRejoin(reason) {
+    if (this.lastBotVoiceChannelId === this.config.voiceChannelId && !['bot-moved', 'bot-disconnected'].includes(reason)) {
+      return;
+    }
     if (this.rejoinTimer) return;
     this.rejoinTimer = setTimeout(() => {
       this.rejoinTimer = null;
@@ -391,6 +452,12 @@ export class VoiceGuard {
     for (const [userId, voiceState] of guild.voiceStates.cache.entries()) {
       if (voiceState.channelId === this.config.voiceChannelId && userId !== this.client.user.id) {
         targetUserIds.add(userId);
+        this.targetVoiceUsers.set(userId, {
+          userId,
+          displayName: voiceState.member?.displayName || voiceState.member?.user?.tag || userId,
+          lastSeenAt: Date.now(),
+          source: 'voice-state-cache'
+        });
       }
     }
 
@@ -399,9 +466,21 @@ export class VoiceGuard {
       for (const [userId, member] of channel.members.entries()) {
         if (!member.user.bot && userId !== this.client.user.id) {
           targetUserIds.add(userId);
+          this.targetVoiceUsers.set(userId, {
+            userId,
+            displayName: member.displayName || member.user.tag || userId,
+            lastSeenAt: Date.now(),
+            source: 'channel-members'
+          });
         }
       }
       this.lastTargetMemberCount = channel.members.filter((member) => !member.user.bot).size;
+    }
+
+    for (const [userId, user] of this.targetVoiceUsers.entries()) {
+      if (Date.now() - user.lastSeenAt < 10 * 60 * 1000) {
+        targetUserIds.add(userId);
+      }
     }
 
     this.lastSubscriptionRefreshAt = Date.now();
@@ -422,6 +501,10 @@ export class VoiceGuard {
     const guild = this.client.guilds.cache.get(this.config.guildId) || await this.client.guilds.fetch(this.config.guildId).catch(() => null);
     const member = guild?.members.me || await guild?.members.fetchMe().catch(() => null);
     if (!member?.voice) return;
+
+    this.lastBotVoiceChannelId = member.voice.channelId || null;
+    this.lastBotServerDeaf = Boolean(member.voice.serverDeaf);
+    this.lastBotSelfDeaf = Boolean(member.voice.selfDeaf);
 
     if (member.voice.serverDeaf) {
       await member.voice.setDeaf(false, `Voice Guard: ses almak icin deaf kaldirildi (${reason})`).catch((error) => {
@@ -539,7 +622,27 @@ export class VoiceGuard {
   isUserInTargetChannel(userId) {
     const guild = this.client.guilds.cache.get(this.config.guildId);
     const member = guild?.members.cache.get(userId);
-    return member?.voice?.channelId === this.config.voiceChannelId;
+    const voiceState = guild?.voiceStates.cache.get(userId);
+    return (
+      member?.voice?.channelId === this.config.voiceChannelId ||
+      voiceState?.channelId === this.config.voiceChannelId ||
+      this.targetVoiceUsers.has(userId)
+    );
+  }
+
+  async updateBotVoiceSnapshot() {
+    const guild = this.client.guilds.cache.get(this.config.guildId) || await this.client.guilds.fetch(this.config.guildId).catch(() => null);
+    const voiceState = guild?.voiceStates.cache.get(this.client.user.id);
+    const member = guild?.members.me || await guild?.members.fetchMe().catch(() => null);
+
+    this.lastBotVoiceChannelId = voiceState?.channelId || member?.voice?.channelId || null;
+    this.lastBotServerDeaf = Boolean(voiceState?.serverDeaf || member?.voice?.serverDeaf);
+    this.lastBotSelfDeaf = Boolean(voiceState?.selfDeaf || member?.voice?.selfDeaf);
+  }
+
+  async isBotInTargetChannel() {
+    await this.updateBotVoiceSnapshot();
+    return this.lastBotVoiceChannelId === this.config.voiceChannelId;
   }
 
   processVolume(userId, pcm) {
@@ -662,17 +765,23 @@ export class VoiceGuard {
   }
 
   clearSubscriptions() {
-    for (const state of this.subscriptions.values()) {
+    const states = [...this.subscriptions.values()];
+    this.subscriptions.clear();
+    for (const state of states) {
+      state.closing = true;
       state.audioStream.destroy();
       state.decoder.destroy();
     }
-    this.subscriptions.clear();
   }
 
   async handleVoiceStateUpdate(oldState, newState) {
     if (newState.guild.id !== this.config.guildId) return;
 
     if (newState.id === this.client.user.id) {
+      this.lastBotVoiceChannelId = newState.channelId || null;
+      this.lastBotServerDeaf = Boolean(newState.serverDeaf);
+      this.lastBotSelfDeaf = Boolean(newState.selfDeaf);
+
       if (newState.channelId === this.config.voiceChannelId) {
         if (newState.serverDeaf || newState.selfDeaf) {
           await this.sendLog({
@@ -714,6 +823,12 @@ export class VoiceGuard {
     const isInTarget = newState.channelId === this.config.voiceChannelId;
 
     if (!wasInTarget && isInTarget) {
+      this.targetVoiceUsers.set(newState.id, {
+        userId: newState.id,
+        displayName: member.displayName || member.user.tag || newState.id,
+        lastSeenAt: Date.now(),
+        source: 'voice-state-update'
+      });
       this.ensureAudioSubscription(member.id, 'member-joined-target');
       await this.sendLog({
         type: 'member_joined_voice',
@@ -725,6 +840,7 @@ export class VoiceGuard {
     }
 
     if (wasInTarget && !isInTarget) {
+      this.targetVoiceUsers.delete(newState.id);
       this.removeAudioSubscription(member.id, 'member-left-target');
       await this.sendLog({
         type: 'member_left_voice',
@@ -738,6 +854,14 @@ export class VoiceGuard {
     if (!isInTarget) return;
 
     this.ensureAudioSubscription(member.id, 'voice-state-update');
+    if (isInTarget) {
+      this.targetVoiceUsers.set(newState.id, {
+        userId: newState.id,
+        displayName: member.displayName || member.user.tag || newState.id,
+        lastSeenAt: Date.now(),
+        source: 'voice-state-update'
+      });
+    }
 
     const changes = [];
     if (oldState.serverMute !== newState.serverMute) changes.push(`server mute: ${formatOnOff(newState.serverMute)}`);
@@ -852,19 +976,28 @@ export class VoiceGuard {
   }
 
   async replyStatus(interaction) {
+    await this.updateBotVoiceSnapshot();
+    await this.refreshVoiceSubscriptions('status-command');
+
     const recorderStats = this.recorder.getStats();
     const activeLevels = [...this.subscriptions.entries()]
       .sort((a, b) => b[1].lastRms - a[1].lastRms)
       .slice(0, 8)
       .map(([userId, state]) => `<@${userId}> ${state.lastRms.toFixed(3)} (${formatDbValue(state.lastDb)}) | Opus: ${state.opusPackets} | PCM: ${state.pcmChunks}`)
       .join('\n') || 'Anlik konusan kullanici yok.';
+    const knownUsers = [...this.targetVoiceUsers.values()]
+      .slice(0, 8)
+      .map((user) => `<@${user.userId}> (${user.source})`)
+      .join('\n') || 'Hedef odada kullanici gorulmedi.';
 
     const embed = new EmbedBuilder()
       .setColor(0xd6ad60)
       .setTitle('Voice Guard Durumu')
       .addFields(
         { name: 'Ses kanali', value: `<#${this.config.voiceChannelId}>`, inline: true },
+        { name: 'Botun bulundugu oda', value: this.lastBotVoiceChannelId ? `<#${this.lastBotVoiceChannelId}>` : 'ses kanalinda gorunmuyor', inline: true },
         { name: 'Baglanti', value: this.connection?.state?.status || 'yok', inline: true },
+        { name: 'Bot deaf', value: `server: ${formatOnOff(this.lastBotServerDeaf)} | self: ${formatOnOff(this.lastBotSelfDeaf)}`, inline: true },
         { name: 'Esik', value: String(this.settings.loudRmsThreshold), inline: true },
         { name: 'Kayit', value: recorderStats.enabled ? 'aktif' : 'kapali', inline: true },
         { name: 'Tampon', value: `${Math.round(recorderStats.bufferedSeconds / 60)} dk / ${recorderStats.maxMinutes} dk`, inline: true },
@@ -876,6 +1009,9 @@ export class VoiceGuard {
         { name: 'Gercek ses', value: `${recorderStats.audioSeconds} sn | peak ${recorderStats.peakRms.toFixed(3)}`, inline: true },
         { name: 'Son ses', value: formatTimestampAgo(recorderStats.lastAudioAt), inline: true },
         { name: 'Son dinleme yenileme', value: formatTimestampAgo(this.lastSubscriptionRefreshAt), inline: true },
+        { name: 'Receiver debug', value: `speaking: ${this.receiverDebug.speakingStarts} | ssrc create: ${this.receiverDebug.ssrcCreates} | ssrc update: ${this.receiverDebug.ssrcUpdates}`, inline: false },
+        { name: 'Son baglanti hatasi', value: this.lastJoinFailure || 'yok', inline: false },
+        { name: 'Hedef odada gorulenler', value: knownUsers.slice(0, 1024), inline: false },
         { name: 'Anlik seviyeler', value: activeLevels.slice(0, 1024), inline: false }
       )
       .setFooter({ text: SIGNATURE })
