@@ -27,6 +27,14 @@ export class RollingRecorder {
     this.userQueues = new Map();
     this.maxQueuedBytesPerUser = this.frameBytes * 250;
     this.lastTickActiveUsers = 0;
+    this.silenceRmsThreshold = 0.003;
+    this.totalPcmBytes = 0;
+    this.totalInputChunks = 0;
+    this.totalFrames = 0;
+    this.totalAudioFrames = 0;
+    this.peakRms = 0;
+    this.lastInputAt = 0;
+    this.lastAudioAt = 0;
   }
 
   start() {
@@ -53,6 +61,13 @@ export class RollingRecorder {
     this.writeIndex = 0;
     this.framesWritten = 0;
     this.userQueues.clear();
+    this.totalPcmBytes = 0;
+    this.totalInputChunks = 0;
+    this.totalFrames = 0;
+    this.totalAudioFrames = 0;
+    this.peakRms = 0;
+    this.lastInputAt = 0;
+    this.lastAudioAt = 0;
   }
 
   pushPcm(userId, pcm) {
@@ -67,6 +82,9 @@ export class RollingRecorder {
     queue.chunks.push(Buffer.from(pcm));
     queue.bytes += pcm.length;
     queue.lastSeen = Date.now();
+    this.totalPcmBytes += pcm.length;
+    this.totalInputChunks += 1;
+    this.lastInputAt = queue.lastSeen;
 
     while (queue.bytes > this.maxQueuedBytesPerUser && queue.chunks.length > 0) {
       const dropped = queue.chunks.shift();
@@ -135,12 +153,28 @@ export class RollingRecorder {
   }
 
   writeFrame(frame) {
-    this.frames[this.writeIndex] = frame;
+    const rms = computeRms(frame);
+    const hasAudio = rms >= this.silenceRmsThreshold;
+    const now = Date.now();
+
+    this.frames[this.writeIndex] = {
+      buffer: Buffer.from(frame),
+      rms,
+      hasAudio,
+      time: now
+    };
     this.writeIndex = (this.writeIndex + 1) % this.maxFrames;
     this.framesWritten = Math.min(this.framesWritten + 1, this.maxFrames);
+    this.totalFrames += 1;
+
+    if (hasAudio) {
+      this.totalAudioFrames += 1;
+      this.lastAudioAt = now;
+      this.peakRms = Math.max(this.peakRms, rms);
+    }
   }
 
-  async saveLastMinutes(minutes = this.maxMinutes) {
+  async saveLastMinutes(minutes = this.maxMinutes, { trimSilence = true } = {}) {
     const safeMinutes = Math.min(Math.max(Number(minutes) || this.maxMinutes, 1), this.maxMinutes);
     const framesToSave = Math.min(
       Math.floor((safeMinutes * 60 * 1000) / this.frameMs),
@@ -152,14 +186,21 @@ export class RollingRecorder {
     }
 
     const start = (this.writeIndex - framesToSave + this.maxFrames) % this.maxFrames;
-    const buffers = [];
+    const selectedFrames = [];
 
     for (let i = 0; i < framesToSave; i += 1) {
-      const frame = this.frames[(start + i) % this.maxFrames] || this.silenceFrame;
-      buffers.push(frame);
+      const frame = this.frames[(start + i) % this.maxFrames] || this.createFrame(this.silenceFrame);
+      selectedFrames.push(frame);
     }
 
-    const pcmData = Buffer.concat(buffers);
+    const audioFrameCount = selectedFrames.filter((frame) => frame.hasAudio).length;
+    if (audioFrameCount === 0) {
+      throw new Error('Son kayit tamponunda gercek ses yakalanmadi. Bot kanalda olabilir ama Discord ses paketleri gelmiyor veya herkes sessizde.');
+    }
+
+    const framesForFile = trimSilence ? trimSilentEdges(selectedFrames) : selectedFrames;
+    const peakRms = framesForFile.reduce((peak, frame) => Math.max(peak, frame.rms), 0);
+    const pcmData = Buffer.concat(framesForFile.map((frame) => frame.buffer));
     const wav = createWavBuffer(pcmData, {
       sampleRate: this.sampleRate,
       channels: this.channels,
@@ -174,8 +215,11 @@ export class RollingRecorder {
     return {
       filePath,
       bytes: wav.length,
-      durationSeconds: Math.max(1, Math.ceil((framesToSave * this.frameMs) / 1000)),
-      frames: framesToSave
+      durationSeconds: Math.max(1, Math.ceil((framesForFile.length * this.frameMs) / 1000)),
+      audioSeconds: formatAudioSeconds(audioFrameCount, this.frameMs),
+      frames: framesForFile.length,
+      audioFrames: audioFrameCount,
+      peakRms
     };
   }
 
@@ -184,9 +228,27 @@ export class RollingRecorder {
       enabled: this.enabled,
       maxMinutes: this.maxMinutes,
       bufferedSeconds: Math.round((this.framesWritten * this.frameMs) / 1000),
+      audioSeconds: formatAudioSeconds(this.totalAudioFrames, this.frameMs),
       activeQueues: this.userQueues.size,
       activeUsersInLastFrame: this.lastTickActiveUsers,
-      frameBytes: this.frameBytes
+      frameBytes: this.frameBytes,
+      totalPcmBytes: this.totalPcmBytes,
+      totalInputChunks: this.totalInputChunks,
+      totalFrames: this.totalFrames,
+      totalAudioFrames: this.totalAudioFrames,
+      peakRms: this.peakRms,
+      lastInputAt: this.lastInputAt,
+      lastAudioAt: this.lastAudioAt
+    };
+  }
+
+  createFrame(buffer) {
+    const rms = computeRms(buffer);
+    return {
+      buffer,
+      rms,
+      hasAudio: rms >= this.silenceRmsThreshold,
+      time: Date.now()
     };
   }
 }
@@ -218,4 +280,38 @@ function createWavBuffer(pcmData, { sampleRate, channels, bytesPerSample }) {
   header.writeUInt32LE(pcmData.length, 40);
 
   return Buffer.concat([header, pcmData]);
+}
+
+function computeRms(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 2) return 0;
+
+  let sumSquares = 0;
+  const samples = Math.floor(buffer.length / 2);
+
+  for (let offset = 0; offset + 1 < buffer.length; offset += 2) {
+    const sample = buffer.readInt16LE(offset) / 32768;
+    sumSquares += sample * sample;
+  }
+
+  return Math.sqrt(sumSquares / samples);
+}
+
+function trimSilentEdges(frames) {
+  let start = 0;
+  let end = frames.length - 1;
+
+  while (start < frames.length && !frames[start].hasAudio) {
+    start += 1;
+  }
+
+  while (end > start && !frames[end].hasAudio) {
+    end -= 1;
+  }
+
+  return frames.slice(start, end + 1);
+}
+
+function formatAudioSeconds(frameCount, frameMs) {
+  if (frameCount <= 0) return 0;
+  return Number(Math.max(0.1, (frameCount * frameMs) / 1000).toFixed(1));
 }

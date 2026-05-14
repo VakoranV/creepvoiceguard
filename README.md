@@ -72,3 +72,29 @@ Baslangic icin `LOUD_RMS_THRESHOLD=0.18` iyi bir degerdir.
 - `data/settings.json`: Komutlarla degisen ayarlar.
 - `logs/audit-log.jsonl`: Guard olaylarinin yerel log kaydi.
 - `recordings/*.wav`: Admin komutuyla kaydedilen son ses tamponlari.
+
+## Kayit Bos Cikarsa
+
+Guncel surum bos/sessiz WAV uretmez; gercek ses yakalanmadiysa komutta hata verir.
+
+Kontrol icin:
+
+```text
+/koruma durum
+```
+
+Burada `Gelen PCM`, `Gercek ses` ve `Son ses` alanlarina bak.
+
+- `Gelen PCM` 0 ise bot ses paketlerini alamiyor demektir. Botun kanalda self-deaf olmadigindan ve ses kanalini duyabildiginden emin ol.
+- `Gelen PCM` artiyor ama `Gercek ses` 0 ise kanalda gercek ses yoktur veya herkes cok kisik/sessizdir.
+- `Gercek ses` artiyorsa `/koruma son10-kaydet dakika:10` dosyayi sesli cikarmalidir.
+
+VDS'te guncelleme yaptiktan sonra:
+
+```powershell
+npm install
+pm2 restart creep-voiceguard
+pm2 logs creep-voiceguard
+```
+
+Bot ses odasindan atilirsa, baska odaya tasinirsa veya Discord voice baglantisi timeout yerse hedef odaya otomatik geri doner. `ABORT_ERR` artik beklenen voice timeout olarak yakalanir ve bot kapanmadan tekrar baglanmayi dener.

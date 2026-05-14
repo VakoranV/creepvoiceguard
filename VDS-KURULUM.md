@@ -174,6 +174,27 @@ pm2 save
 
 Windows PowerShell'de de ayni komutlar calisir.
 
+Restarttan sonra logda yeni surumun calistigini kontrol et:
+
+```bash
+pm2 logs creep-voiceguard
+```
+
+Yeni kayit duzeltmesi geldiyse `/koruma durum` komutunda `Gelen PCM`, `Gercek ses` ve `Son ses` alanlarini gorursun. Logda `ABORT_ERR` gorursen bot artik kapanmamali; `Ses kanalina baglanamadi` diye yazip 5 saniye sonra yeniden denemeli.
+
+Botu odadan atarsan veya baska odaya tasirsan yine ayni hedef odaya geri doner. Bu davranis icin botun hedef ses kanalinda `Connect`, `Speak` ve kanali gorme izni olmali.
+
+PM2'de eski/yanlis isimli ikinci process varsa temizle:
+
+```bash
+pm2 status
+pm2 delete creep-vo
+pm2 start ecosystem.config.cjs
+pm2 save
+```
+
+`creep-vo` sadece ornek eski isimdir; `pm2 status` ciktisinda ayni bot iki kere gorunuyorsa eski olani sil.
+
 ## 5. Sik Kullanilan Komutlar
 
 ```bash

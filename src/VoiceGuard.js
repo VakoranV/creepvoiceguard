@@ -5,6 +5,7 @@ import {
   AttachmentBuilder,
   EmbedBuilder,
   Events,
+  MessageFlags,
   PermissionFlagsBits,
   SlashCommandBuilder
 } from 'discord.js';
@@ -32,6 +33,9 @@ export class VoiceGuard {
     this.activeMuted = new Map();
     this.healthTimer = null;
     this.rejoinTimer = null;
+    this.joinInFlight = false;
+    this.lastJoinAttemptAt = 0;
+    this.stopping = false;
     this.auditFile = path.join(config.logsDir, 'audit-log.jsonl');
     this.settingsStore = new SettingsStore(path.join(config.dataDir, 'settings.json'), {
       recordingEnabled: config.recordingEnabled,
@@ -64,6 +68,7 @@ export class VoiceGuard {
   }
 
   async stop() {
+    this.stopping = true;
     this.recorder.stop();
     if (this.healthTimer) clearInterval(this.healthTimer);
     if (this.rejoinTimer) clearTimeout(this.rejoinTimer);
@@ -76,6 +81,13 @@ export class VoiceGuard {
     this.client.on(Events.InteractionCreate, (interaction) => this.handleInteraction(interaction));
     this.client.on(Events.VoiceStateUpdate, (oldState, newState) => this.handleVoiceStateUpdate(oldState, newState));
     this.client.on(Events.Error, (error) => {
+      if (isExpectedAbortError(error)) {
+        console.warn(`[discord:voice-timeout] ${normalizeErrorMessage(error)} | tekrar denenecek`);
+        void this.appendAudit('discord_voice_timeout', { message: normalizeErrorMessage(error) });
+        this.scheduleRejoin('discord-abort-error');
+        return;
+      }
+
       console.error('[discord:error]', error);
       void this.appendAudit('discord_error', { message: error.message, stack: error.stack });
     });
@@ -88,15 +100,16 @@ export class VoiceGuard {
       activities: [{ type: ActivityType.Watching, name: `Voice Guard | ${SIGNATURE}` }]
     });
 
-    await this.registerSlashCommands();
-    await this.joinTargetVoice('startup');
     this.startHealthLoop();
+    await this.registerSlashCommands();
+    await this.safeJoinTargetVoice('startup');
 
     await this.sendLog({
       type: 'guard_ready',
       title: 'Voice Guard aktif',
       description: [
-        `Bot sabit ses kanalina baglandi: <#${this.config.voiceChannelId}>`,
+        `Hedef ses kanali: <#${this.config.voiceChannelId}>`,
+        `Baglanti durumu: ${this.connection?.state?.status || 'baglanamadi, tekrar denenecek'}`,
         `Ses esigi: ${this.settings.loudRmsThreshold}`,
         `Son ${this.config.maxRecordingMinutes} dakika kayit tamponu: ${this.settings.recordingEnabled ? 'aktif' : 'kapali'}`,
         'Kayit ozelligi kullanilan sunucuda herkese acikca bildirilmelidir.',
@@ -192,33 +205,77 @@ export class VoiceGuard {
     ];
   }
 
-  async joinTargetVoice(reason = 'manual') {
-    const { guild, channel } = await this.fetchTargetVoiceChannel();
+  async safeJoinTargetVoice(reason = 'manual') {
+    try {
+      return await this.joinTargetVoice(reason);
+    } catch (error) {
+      await this.handleJoinFailure(reason, error);
+      return null;
+    }
+  }
 
-    const existing = getVoiceConnection(guild.id);
-    if (existing) {
-      existing.destroy();
+  async joinTargetVoice(reason = 'manual') {
+    if (this.joinInFlight) {
+      return this.connection;
     }
 
-    this.connection = joinVoiceChannel({
-      guildId: guild.id,
-      channelId: channel.id,
-      adapterCreator: guild.voiceAdapterCreator,
-      selfDeaf: false,
-      selfMute: false
-    });
+    this.joinInFlight = true;
+    this.lastJoinAttemptAt = Date.now();
 
-    this.wireConnection(this.connection);
-    await entersState(this.connection, VoiceConnectionStatus.Ready, 20000);
+    try {
+      const { guild, channel } = await this.fetchTargetVoiceChannel();
+
+      const existing = getVoiceConnection(guild.id);
+      if (existing) {
+        existing.destroy();
+      }
+
+      this.connection = joinVoiceChannel({
+        guildId: guild.id,
+        channelId: channel.id,
+        adapterCreator: guild.voiceAdapterCreator,
+        selfDeaf: false,
+        selfMute: false
+      });
+
+      this.wireConnection(this.connection);
+      await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs);
+
+      await this.sendLog({
+        type: 'voice_joined',
+        title: 'Ses kanalina baglandi',
+        description: `Hedef kanal: ${channel.name} (${channel.id})\nSebep: ${reason}`,
+        color: 0x4ade80
+      });
+
+      return this.connection;
+    } finally {
+      this.joinInFlight = false;
+    }
+  }
+
+  async handleJoinFailure(reason, error) {
+    const message = normalizeErrorMessage(error);
+    console.warn(`[voice:join-failed] ${reason}: ${message}`);
+
+    if (this.connection) {
+      this.connection.destroy();
+      this.connection = null;
+    }
 
     await this.sendLog({
-      type: 'voice_joined',
-      title: 'Ses kanalina baglandi',
-      description: `Hedef kanal: ${channel.name} (${channel.id})\nSebep: ${reason}`,
-      color: 0x4ade80
-    });
+      type: 'voice_join_failed',
+      title: 'Ses kanalina baglanamadi',
+      description: [
+        `Hedef kanal: <#${this.config.voiceChannelId}>`,
+        `Sebep: ${reason}`,
+        `Hata: ${message}`,
+        'Bot 5 saniye sonra tekrar deneyecek.'
+      ].join('\n'),
+      color: 0xef4444
+    }).catch(() => null);
 
-    return this.connection;
+    this.scheduleRejoin(`retry-after-${reason}`);
   }
 
   wireConnection(connection) {
@@ -236,6 +293,9 @@ export class VoiceGuard {
           entersState(connection, VoiceConnectionStatus.Connecting, 5000)
         ]);
       } catch {
+        if (this.connection === connection) {
+          this.connection = null;
+        }
         connection.destroy();
         this.scheduleRejoin('disconnect');
       }
@@ -243,9 +303,22 @@ export class VoiceGuard {
 
     connection.on(VoiceConnectionStatus.Destroyed, () => {
       this.clearSubscriptions();
+      if (this.connection === connection) {
+        this.connection = null;
+      }
+      if (!this.stopping && !this.joinInFlight) {
+        this.scheduleRejoin('connection-destroyed');
+      }
     });
 
     connection.on('error', (error) => {
+      if (isExpectedAbortError(error)) {
+        console.warn(`[voice:timeout] ${normalizeErrorMessage(error)} | tekrar denenecek`);
+        void this.appendAudit('voice_timeout', { message: normalizeErrorMessage(error) });
+        this.scheduleRejoin('voice-abort-error');
+        return;
+      }
+
       console.error('[voice:error]', error);
       void this.sendLog({
         type: 'voice_error',
@@ -267,21 +340,22 @@ export class VoiceGuard {
   async ensureConnected() {
     if (!this.client.isReady()) return;
     const status = this.connection?.state?.status;
-    if (status === VoiceConnectionStatus.Ready || status === VoiceConnectionStatus.Connecting) return;
-    await this.joinTargetVoice('health-check').catch((error) => {
-      console.error('[voice:health]', error);
-      void this.appendAudit('voice_health_error', { message: error.message });
-    });
+    if (status === VoiceConnectionStatus.Ready) return;
+
+    const connectingStillFresh = (
+      (status === VoiceConnectionStatus.Connecting || status === VoiceConnectionStatus.Signalling) &&
+      Date.now() - this.lastJoinAttemptAt < 45000
+    );
+
+    if (this.joinInFlight || connectingStillFresh) return;
+    await this.safeJoinTargetVoice('health-check');
   }
 
   scheduleRejoin(reason) {
     if (this.rejoinTimer) return;
     this.rejoinTimer = setTimeout(() => {
       this.rejoinTimer = null;
-      void this.joinTargetVoice(reason).catch((error) => {
-        console.error('[voice:rejoin]', error);
-        this.scheduleRejoin('retry');
-      });
+      void this.safeJoinTargetVoice(reason);
     }, 5000);
     this.rejoinTimer.unref?.();
   }
@@ -313,15 +387,42 @@ export class VoiceGuard {
       loudSince: 0,
       warnedAt: 0,
       muteCooldownUntil: 0,
-      muteInFlight: false
+      muteInFlight: false,
+      opusPackets: 0,
+      pcmChunks: 0,
+      pcmBytes: 0,
+      peakRms: 0,
+      startedAt: Date.now(),
+      lastOpusAt: 0,
+      lastPcmAt: 0,
+      firstPcmLogged: false
     };
 
     this.subscriptions.set(userId, state);
+    audioStream.on('data', (packet) => {
+      state.opusPackets += 1;
+      state.lastOpusAt = Date.now();
+      if (state.opusPackets === 1) {
+        void this.appendAudit('voice_opus_received', { userId, bytes: packet.length });
+      }
+    });
     audioStream.pipe(decoder);
 
     decoder.on('data', (pcm) => {
+      state.pcmChunks += 1;
+      state.pcmBytes += pcm.length;
+      state.lastPcmAt = Date.now();
       this.recorder.pushPcm(userId, pcm);
       this.processVolume(userId, pcm);
+
+      if (!state.firstPcmLogged) {
+        state.firstPcmLogged = true;
+        void this.appendAudit('voice_pcm_received', {
+          userId,
+          bytes: pcm.length,
+          rms: Number(state.lastRms.toFixed(4))
+        });
+      }
     });
 
     const cleanup = () => {
@@ -352,6 +453,7 @@ export class VoiceGuard {
     const threshold = Number(this.settings.loudRmsThreshold) || this.config.loudRmsThreshold;
     state.lastRms = rms;
     state.lastDb = rmsToDbValue(rms);
+    state.peakRms = Math.max(state.peakRms, rms);
 
     if (rms >= threshold) {
       if (!state.loudSince) state.loudSince = now;
@@ -474,9 +576,21 @@ export class VoiceGuard {
 
     if (newState.id === this.client.user.id) {
       if (newState.channelId && newState.channelId !== this.config.voiceChannelId) {
+        await this.sendLog({
+          type: 'bot_moved',
+          title: 'Bot hedef odadan tasindi',
+          description: `Bot <#${newState.channelId}> odasina tasindi. Hedef odaya geri donuyor: <#${this.config.voiceChannelId}>`,
+          color: 0xf59e0b
+        }).catch(() => null);
         this.scheduleRejoin('bot-moved');
       }
-      if (!newState.channelId && oldState.channelId === this.config.voiceChannelId) {
+      if (!newState.channelId) {
+        await this.sendLog({
+          type: 'bot_disconnected',
+          title: 'Bot ses odasindan atildi',
+          description: `Bot ses kanalindan ayrildi veya atildi. Hedef odaya geri donuyor: <#${this.config.voiceChannelId}>`,
+          color: 0xf59e0b
+        }).catch(() => null);
         this.scheduleRejoin('bot-disconnected');
       }
       return;
@@ -533,7 +647,7 @@ export class VoiceGuard {
     if (!this.canManageGuard(interaction)) {
       await interaction.reply({
         content: 'Bu komutlari sadece Discord Administrator yetkisi olanlar kullanabilir.',
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
       return;
     }
@@ -557,9 +671,13 @@ export class VoiceGuard {
       }
 
       if (subcommand === 'baglan') {
-        await interaction.deferReply({ ephemeral: true });
-        await this.joinTargetVoice('slash-command');
-        await interaction.editReply('Bot hedef ses kanalina baglandi.');
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const connection = await this.safeJoinTargetVoice('slash-command');
+        await interaction.editReply(
+          connection?.state?.status === VoiceConnectionStatus.Ready
+            ? 'Bot hedef ses kanalina baglandi.'
+            : 'Bot su an baglanamadi, otomatik olarak tekrar deneyecek. Log kanalini kontrol et.'
+        );
         return;
       }
 
@@ -578,7 +696,7 @@ export class VoiceGuard {
           description: `Kayit tamponu: ${enabled ? 'aktif' : 'kapali'}`,
           color: enabled ? 0x4ade80 : 0x94a3b8
         });
-        await interaction.reply({ content: `Kayit tamponu ${enabled ? 'acildi' : 'kapatildi'}.`, ephemeral: true });
+        await interaction.reply({ content: `Kayit tamponu ${enabled ? 'acildi' : 'kapatildi'}.`, flags: MessageFlags.Ephemeral });
         return;
       }
 
@@ -591,7 +709,7 @@ export class VoiceGuard {
           description: `Yeni RMS esigi: ${value}`,
           color: 0xd6ad60
         });
-        await interaction.reply({ content: `Yuksek ses esigi ${value} olarak ayarlandi.`, ephemeral: true });
+        await interaction.reply({ content: `Yuksek ses esigi ${value} olarak ayarlandi.`, flags: MessageFlags.Ephemeral });
         return;
       }
 
@@ -604,7 +722,7 @@ export class VoiceGuard {
       if (interaction.deferred || interaction.replied) {
         await interaction.editReply(message).catch(() => null);
       } else {
-        await interaction.reply({ content: message, ephemeral: true }).catch(() => null);
+        await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => null);
       }
     }
   }
@@ -614,7 +732,7 @@ export class VoiceGuard {
     const activeLevels = [...this.subscriptions.entries()]
       .sort((a, b) => b[1].lastRms - a[1].lastRms)
       .slice(0, 8)
-      .map(([userId, state]) => `<@${userId}> ${state.lastRms.toFixed(3)} (${formatDbValue(state.lastDb)})`)
+      .map(([userId, state]) => `<@${userId}> ${state.lastRms.toFixed(3)} (${formatDbValue(state.lastDb)}) | PCM: ${state.pcmChunks}`)
       .join('\n') || 'Anlik konusan kullanici yok.';
 
     const embed = new EmbedBuilder()
@@ -627,12 +745,15 @@ export class VoiceGuard {
         { name: 'Kayit', value: recorderStats.enabled ? 'aktif' : 'kapali', inline: true },
         { name: 'Tampon', value: `${Math.round(recorderStats.bufferedSeconds / 60)} dk / ${recorderStats.maxMinutes} dk`, inline: true },
         { name: 'Mute listesi', value: `${this.activeMuted.size} kullanici`, inline: true },
+        { name: 'Gelen PCM', value: `${formatBytes(recorderStats.totalPcmBytes)} / ${recorderStats.totalInputChunks} parca`, inline: true },
+        { name: 'Gercek ses', value: `${recorderStats.audioSeconds} sn | peak ${recorderStats.peakRms.toFixed(3)}`, inline: true },
+        { name: 'Son ses', value: formatTimestampAgo(recorderStats.lastAudioAt), inline: true },
         { name: 'Anlik seviyeler', value: activeLevels.slice(0, 1024), inline: false }
       )
       .setFooter({ text: SIGNATURE })
       .setTimestamp(new Date());
 
-    await interaction.reply({ embeds: [embed], ephemeral: true });
+    await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
   }
 
   async replyHelp(interaction) {
@@ -656,17 +777,19 @@ export class VoiceGuard {
       .setFooter({ text: SIGNATURE })
       .setTimestamp(new Date());
 
-    await interaction.reply({ embeds: [embed], ephemeral: true });
+    await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
   }
 
   async handleSaveLast10(interaction) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const minutes = interaction.options.getInteger('dakika') || this.config.maxRecordingMinutes;
     const result = await this.recorder.saveLastMinutes(minutes);
     const content = [
       `Kayit hazir: ${path.basename(result.filePath)}`,
       `Sure: ${result.durationSeconds} sn`,
+      `Gercek ses: ${result.audioSeconds} sn`,
+      `En yuksek seviye: ${result.peakRms.toFixed(3)}`,
       `Boyut: ${formatBytes(result.bytes)}`,
       `Yerel dosya: ${result.filePath}`
     ].join('\n');
@@ -683,13 +806,13 @@ export class VoiceGuard {
     await this.sendLog({
       type: 'recording_saved',
       title: 'Son kayit dosyaya aktarildi',
-      description: `${interaction.user.tag} son ${minutes} dakikayi kaydetti.\nDosya: ${result.filePath}\nBoyut: ${formatBytes(result.bytes)}`,
+      description: `${interaction.user.tag} son ${minutes} dakikayi kaydetti.\nDosya: ${result.filePath}\nGercek ses: ${result.audioSeconds} sn\nPeak: ${result.peakRms.toFixed(3)}\nBoyut: ${formatBytes(result.bytes)}`,
       color: 0x4ade80
     });
   }
 
   async handleManualUnmute(interaction) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const user = interaction.options.getUser('kullanici', true);
     const member = await this.fetchMember(user.id);
 
@@ -794,6 +917,36 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatTimestampAgo(timestamp) {
+  if (!timestamp) return 'henuz yok';
+  const seconds = Math.max(0, Math.round((Date.now() - timestamp) / 1000));
+  if (seconds < 60) return `${seconds} sn once`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} dk once`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} sa once`;
+}
+
+function normalizeErrorMessage(error) {
+  if (!error) return 'bilinmeyen hata';
+  const parts = [];
+  if (error.code) parts.push(error.code);
+  if (error.name && error.name !== error.code) parts.push(error.name);
+  if (error.message) parts.push(error.message);
+  if (error.cause?.message && error.cause.message !== error.message) parts.push(error.cause.message);
+  return parts.join(' | ') || String(error);
+}
+
+function isExpectedAbortError(error) {
+  if (!error) return false;
+  return (
+    error.code === 'ABORT_ERR' ||
+    error.name === 'AbortError' ||
+    error.cause?.name === 'AbortError' ||
+    error.cause?.code === 'ABORT_ERR'
+  );
 }
 
 function signedDescription(text) {

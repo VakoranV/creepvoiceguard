@@ -19,6 +19,8 @@ const client = new Client({
 
 const guard = new VoiceGuard(client, config);
 
+console.log('[build] creep-voiceguard v1.0.1 | voice-timeout-rejoin aktif');
+
 guard.start().catch((error) => {
   console.error('[fatal]', error);
   process.exit(1);
@@ -33,5 +35,40 @@ async function shutdown(signal) {
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
 process.on('unhandledRejection', (error) => {
+  if (isExpectedAbortError(error)) {
+    console.warn(`[voice-timeout] ${normalizeErrorMessage(error)} | PM2 yeniden baslatmadan bot tekrar deneyecek`);
+    return;
+  }
+
   console.error('[unhandledRejection]', error);
 });
+
+process.on('uncaughtException', (error) => {
+  if (isExpectedAbortError(error)) {
+    console.warn(`[voice-timeout] ${normalizeErrorMessage(error)} | PM2 yeniden baslatmadan bot tekrar deneyecek`);
+    return;
+  }
+
+  console.error('[uncaughtException]', error);
+  process.exit(1);
+});
+
+function normalizeErrorMessage(error) {
+  if (!error) return 'bilinmeyen hata';
+  const parts = [];
+  if (error.code) parts.push(error.code);
+  if (error.name && error.name !== error.code) parts.push(error.name);
+  if (error.message) parts.push(error.message);
+  if (error.cause?.message && error.cause.message !== error.message) parts.push(error.cause.message);
+  return parts.join(' | ') || String(error);
+}
+
+function isExpectedAbortError(error) {
+  if (!error) return false;
+  return (
+    error.code === 'ABORT_ERR' ||
+    error.name === 'AbortError' ||
+    error.cause?.name === 'AbortError' ||
+    error.cause?.code === 'ABORT_ERR'
+  );
+}
