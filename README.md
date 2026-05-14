@@ -1,0 +1,74 @@
+# CREEP VoiceGuard
+
+Discord ses kanali icin voice guard botu:
+
+- `1364705606191022204` ses kanalinda sabit kalir, koparsa tekrar baglanir.
+- Konusan kullanicilarin ses seviyesini izler.
+- `ADMIN_ROLE_IDS` icindeki roller ve Discord `Administrator` yetkisi otomatik mute'tan muaftir.
+- Slash komutlarini sadece Discord `Administrator` yetkisi olanlar kullanabilir.
+- Admin olmayan biri belirlenen esigin ustunde surekli konusursa server mute atar.
+- Hedef kanala giris/cikis, mute/deaf degisimleri ve guard olaylarini log kanalina bildirir.
+- Son 10 dakikayi RAM'de dongu kayit tamponu olarak tutar.
+- Yetkili komutuyla son tamponu WAV dosyasina aktarir.
+- Komut aciklamalarinda ve bot cevaplarinda `by VakoranV` imzasi bulunur.
+
+> Ses kaydi mahremiyet ve yerel hukuk acisindan hassastir. Bu botu kullanirken sunucudaki kisilere kayit ozelliginin acik oldugunu net sekilde bildirin ve gerekli riza/kurallari uygulayin.
+
+## Kurulum
+
+1. Paketleri kur:
+
+```powershell
+npm install
+```
+
+2. `.env.example` dosyasini `.env` olarak kopyala ve doldur:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+3. Discord Developer Portal'da bot icin sunucuya su izinleri ver:
+
+- View Channels
+- Connect
+- Speak
+- Use Voice Activity
+- Mute Members
+- Send Messages
+- Embed Links
+- Attach Files
+
+4. Botu baslat:
+
+```powershell
+npm start
+```
+
+VDS'e atmak ve botu otomatik acilacak hale getirmek icin [VDS-KURULUM.md](./VDS-KURULUM.md) dosyasindaki PM2 adimlarini takip et.
+
+## Slash Komutlari
+
+Bot acilinca sunucuda `/koruma` ve `/yardim` komutlarini otomatik kaydeder.
+
+- `/koruma durum` guard durumunu ve anlik ses seviyelerini gosterir.
+- `/koruma baglan` botu hedef ses kanalina tekrar baglar.
+- `/koruma son10-kaydet dakika:10` son kayit tamponunu `recordings/` icine WAV olarak kaydeder.
+- `/koruma kayit aktif:true/false` kayit tamponunu acar veya kapatir.
+- `/koruma ses-esigi deger:0.18` yuksek ses esigini degistirir.
+- `/koruma susturma-ac kullanici:@kullanici` server mute'u kaldirir.
+- `/koruma yardim` veya `/yardim` komut listesini gosterir.
+
+## Ses Esigi Ayari
+
+Baslangic icin `LOUD_RMS_THRESHOLD=0.18` iyi bir degerdir.
+
+- Cok cabuk mute atarsa `0.22` veya `0.30` dene.
+- Bagiranlari kaciriyorsa `0.12` veya `0.15` dene.
+- `LOUD_DURATION_MS=2500`, ses esiginin kac milisaniye boyunca asilmasi gerektigini belirler.
+
+## Klasorler
+
+- `data/settings.json`: Komutlarla degisen ayarlar.
+- `logs/audit-log.jsonl`: Guard olaylarinin yerel log kaydi.
+- `recordings/*.wav`: Admin komutuyla kaydedilen son ses tamponlari.

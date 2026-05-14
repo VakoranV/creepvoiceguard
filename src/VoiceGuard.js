@@ -1,0 +1,801 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  ActivityType,
+  AttachmentBuilder,
+  EmbedBuilder,
+  Events,
+  PermissionFlagsBits,
+  SlashCommandBuilder
+} from 'discord.js';
+import {
+  EndBehaviorType,
+  VoiceConnectionStatus,
+  entersState,
+  getVoiceConnection,
+  joinVoiceChannel
+} from '@discordjs/voice';
+import prism from 'prism-media';
+import { RollingRecorder } from './RollingRecorder.js';
+import { SettingsStore } from './settingsStore.js';
+
+const SIGNATURE = 'by VakoranV';
+const PRIMARY_COMMAND = 'koruma';
+const HELP_COMMAND = 'yardim';
+
+export class VoiceGuard {
+  constructor(client, config) {
+    this.client = client;
+    this.config = config;
+    this.connection = null;
+    this.subscriptions = new Map();
+    this.activeMuted = new Map();
+    this.healthTimer = null;
+    this.rejoinTimer = null;
+    this.auditFile = path.join(config.logsDir, 'audit-log.jsonl');
+    this.settingsStore = new SettingsStore(path.join(config.dataDir, 'settings.json'), {
+      recordingEnabled: config.recordingEnabled,
+      loudRmsThreshold: config.loudRmsThreshold
+    });
+    this.settings = {
+      recordingEnabled: config.recordingEnabled,
+      loudRmsThreshold: config.loudRmsThreshold
+    };
+    this.recorder = new RollingRecorder({
+      recordingsDir: config.recordingsDir,
+      enabled: config.recordingEnabled,
+      maxMinutes: config.maxRecordingMinutes
+    });
+  }
+
+  async start() {
+    await Promise.all([
+      fs.mkdir(this.config.dataDir, { recursive: true }),
+      fs.mkdir(this.config.logsDir, { recursive: true }),
+      fs.mkdir(this.config.recordingsDir, { recursive: true })
+    ]);
+
+    this.settings = await this.settingsStore.load();
+    this.recorder.setEnabled(this.settings.recordingEnabled);
+    this.recorder.start();
+    this.registerEvents();
+
+    await this.client.login(this.config.token);
+  }
+
+  async stop() {
+    this.recorder.stop();
+    if (this.healthTimer) clearInterval(this.healthTimer);
+    if (this.rejoinTimer) clearTimeout(this.rejoinTimer);
+    this.connection?.destroy();
+    this.client.destroy();
+  }
+
+  registerEvents() {
+    this.client.once(Events.ClientReady, (readyClient) => this.onReady(readyClient));
+    this.client.on(Events.InteractionCreate, (interaction) => this.handleInteraction(interaction));
+    this.client.on(Events.VoiceStateUpdate, (oldState, newState) => this.handleVoiceStateUpdate(oldState, newState));
+    this.client.on(Events.Error, (error) => {
+      console.error('[discord:error]', error);
+      void this.appendAudit('discord_error', { message: error.message, stack: error.stack });
+    });
+  }
+
+  async onReady(readyClient) {
+    console.log(`[ready] ${readyClient.user.tag} aktif.`);
+    readyClient.user.setPresence({
+      status: 'online',
+      activities: [{ type: ActivityType.Watching, name: `Voice Guard | ${SIGNATURE}` }]
+    });
+
+    await this.registerSlashCommands();
+    await this.joinTargetVoice('startup');
+    this.startHealthLoop();
+
+    await this.sendLog({
+      type: 'guard_ready',
+      title: 'Voice Guard aktif',
+      description: [
+        `Bot sabit ses kanalina baglandi: <#${this.config.voiceChannelId}>`,
+        `Ses esigi: ${this.settings.loudRmsThreshold}`,
+        `Son ${this.config.maxRecordingMinutes} dakika kayit tamponu: ${this.settings.recordingEnabled ? 'aktif' : 'kapali'}`,
+        'Kayit ozelligi kullanilan sunucuda herkese acikca bildirilmelidir.',
+        SIGNATURE
+      ].join('\n'),
+      color: 0xd6ad60
+    });
+  }
+
+  async registerSlashCommands() {
+    const guild = await this.client.guilds.fetch(this.config.guildId);
+    await guild.commands.set(this.buildCommands());
+    console.log('[commands] /koruma ve /yardim komutlari guncellendi.');
+  }
+
+  buildCommands() {
+    return [
+      new SlashCommandBuilder()
+        .setName(PRIMARY_COMMAND)
+        .setDescription(signedDescription('Ses kanali koruma yonetimi'))
+        .setDMPermission(false)
+        .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName('durum')
+            .setDescription(signedDescription('Voice Guard durumunu gosterir'))
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName('baglan')
+            .setDescription(signedDescription('Botu hedef ses kanalina tekrar baglar'))
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName('son10-kaydet')
+            .setDescription(signedDescription('Son kayit tamponunu WAV dosyasi olarak kaydeder'))
+            .addIntegerOption((option) =>
+              option
+                .setName('dakika')
+                .setDescription(signedDescription('Kaydedilecek dakika'))
+                .setMinValue(1)
+                .setMaxValue(this.config.maxRecordingMinutes)
+                .setRequired(false)
+            )
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName('kayit')
+            .setDescription(signedDescription('Son 10 dakika kayit tamponunu acar veya kapatir'))
+            .addBooleanOption((option) =>
+              option
+                .setName('aktif')
+                .setDescription(signedDescription('Kayit tamponu acik mi?'))
+                .setRequired(true)
+            )
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName('ses-esigi')
+            .setDescription(signedDescription('Yuksek ses RMS esigini ayarlar'))
+            .addNumberOption((option) =>
+              option
+                .setName('deger')
+                .setDescription(signedDescription('0.12 hassas, 0.18 normal, 0.30 daha toleransli'))
+                .setMinValue(0.01)
+                .setMaxValue(1)
+                .setRequired(true)
+            )
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName('susturma-ac')
+            .setDescription(signedDescription('Bir kullanicinin server mute durumunu kaldirir'))
+            .addUserOption((option) =>
+              option
+                .setName('kullanici')
+                .setDescription(signedDescription('Unmute edilecek kullanici'))
+                .setRequired(true)
+            )
+        )
+        .addSubcommand((subcommand) =>
+          subcommand
+            .setName(HELP_COMMAND)
+            .setDescription(signedDescription('Komut listesini ve kullanimini gosterir'))
+        )
+        .toJSON(),
+      new SlashCommandBuilder()
+        .setName(HELP_COMMAND)
+        .setDescription(signedDescription('Voice Guard yardim menusu'))
+        .setDMPermission(false)
+        .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+        .toJSON()
+    ];
+  }
+
+  async joinTargetVoice(reason = 'manual') {
+    const { guild, channel } = await this.fetchTargetVoiceChannel();
+
+    const existing = getVoiceConnection(guild.id);
+    if (existing) {
+      existing.destroy();
+    }
+
+    this.connection = joinVoiceChannel({
+      guildId: guild.id,
+      channelId: channel.id,
+      adapterCreator: guild.voiceAdapterCreator,
+      selfDeaf: false,
+      selfMute: false
+    });
+
+    this.wireConnection(this.connection);
+    await entersState(this.connection, VoiceConnectionStatus.Ready, 20000);
+
+    await this.sendLog({
+      type: 'voice_joined',
+      title: 'Ses kanalina baglandi',
+      description: `Hedef kanal: ${channel.name} (${channel.id})\nSebep: ${reason}`,
+      color: 0x4ade80
+    });
+
+    return this.connection;
+  }
+
+  wireConnection(connection) {
+    connection.receiver.speaking.on('start', (userId) => this.handleSpeakingStart(userId));
+
+    connection.on(VoiceConnectionStatus.Ready, () => {
+      console.log('[voice] Baglanti hazir.');
+    });
+
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+      console.warn('[voice] Baglanti koptu, tekrar baglanma deneniyor.');
+      try {
+        await Promise.race([
+          entersState(connection, VoiceConnectionStatus.Signalling, 5000),
+          entersState(connection, VoiceConnectionStatus.Connecting, 5000)
+        ]);
+      } catch {
+        connection.destroy();
+        this.scheduleRejoin('disconnect');
+      }
+    });
+
+    connection.on(VoiceConnectionStatus.Destroyed, () => {
+      this.clearSubscriptions();
+    });
+
+    connection.on('error', (error) => {
+      console.error('[voice:error]', error);
+      void this.sendLog({
+        type: 'voice_error',
+        title: 'Ses baglanti hatasi',
+        description: error.message,
+        color: 0xef4444
+      });
+    });
+  }
+
+  startHealthLoop() {
+    if (this.healthTimer) return;
+    this.healthTimer = setInterval(() => {
+      void this.ensureConnected();
+    }, 30000);
+    this.healthTimer.unref?.();
+  }
+
+  async ensureConnected() {
+    if (!this.client.isReady()) return;
+    const status = this.connection?.state?.status;
+    if (status === VoiceConnectionStatus.Ready || status === VoiceConnectionStatus.Connecting) return;
+    await this.joinTargetVoice('health-check').catch((error) => {
+      console.error('[voice:health]', error);
+      void this.appendAudit('voice_health_error', { message: error.message });
+    });
+  }
+
+  scheduleRejoin(reason) {
+    if (this.rejoinTimer) return;
+    this.rejoinTimer = setTimeout(() => {
+      this.rejoinTimer = null;
+      void this.joinTargetVoice(reason).catch((error) => {
+        console.error('[voice:rejoin]', error);
+        this.scheduleRejoin('retry');
+      });
+    }, 5000);
+    this.rejoinTimer.unref?.();
+  }
+
+  async fetchTargetVoiceChannel() {
+    const guild = await this.client.guilds.fetch(this.config.guildId);
+    const channel = await guild.channels.fetch(this.config.voiceChannelId);
+    if (!channel?.isVoiceBased()) {
+      throw new Error('VOICE_CHANNEL_ID bir ses kanali degil veya bot kanali goremiyor.');
+    }
+    return { guild, channel };
+  }
+
+  handleSpeakingStart(userId) {
+    if (!this.connection || userId === this.client.user.id || this.subscriptions.has(userId)) return;
+
+    const audioStream = this.connection.receiver.subscribe(userId, {
+      end: {
+        behavior: EndBehaviorType.AfterSilence,
+        duration: 1200
+      }
+    });
+    const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
+    const state = {
+      audioStream,
+      decoder,
+      lastRms: 0,
+      lastDb: Number.NEGATIVE_INFINITY,
+      loudSince: 0,
+      warnedAt: 0,
+      muteCooldownUntil: 0,
+      muteInFlight: false
+    };
+
+    this.subscriptions.set(userId, state);
+    audioStream.pipe(decoder);
+
+    decoder.on('data', (pcm) => {
+      this.recorder.pushPcm(userId, pcm);
+      this.processVolume(userId, pcm);
+    });
+
+    const cleanup = () => {
+      if (!this.subscriptions.has(userId)) return;
+      this.subscriptions.delete(userId);
+      audioStream.destroy();
+      decoder.destroy();
+    };
+
+    audioStream.once('end', cleanup);
+    audioStream.once('close', cleanup);
+    audioStream.once('error', (error) => {
+      console.warn(`[audio:${userId}] ${error.message}`);
+      cleanup();
+    });
+    decoder.once('error', (error) => {
+      console.warn(`[decoder:${userId}] ${error.message}`);
+      cleanup();
+    });
+  }
+
+  processVolume(userId, pcm) {
+    const state = this.subscriptions.get(userId);
+    if (!state) return;
+
+    const rms = computeRms(pcm);
+    const now = Date.now();
+    const threshold = Number(this.settings.loudRmsThreshold) || this.config.loudRmsThreshold;
+    state.lastRms = rms;
+    state.lastDb = rmsToDbValue(rms);
+
+    if (rms >= threshold) {
+      if (!state.loudSince) state.loudSince = now;
+
+      if (this.config.loudWarnMs > 0 && now - state.loudSince >= this.config.loudWarnMs && now - state.warnedAt >= 60000) {
+        state.warnedAt = now;
+        void this.logLoudWarning(userId, rms, now - state.loudSince);
+      }
+
+      if (now - state.loudSince >= this.config.loudDurationMs && now >= state.muteCooldownUntil && !state.muteInFlight) {
+        void this.applyLoudMute(userId, rms, state);
+      }
+      return;
+    }
+
+    if (rms < threshold * this.config.loudResetRatio) {
+      state.loudSince = 0;
+    }
+  }
+
+  async logLoudWarning(userId, rms, durationMs) {
+    const member = await this.fetchMember(userId).catch(() => null);
+    const name = member ? member.displayName : userId;
+    await this.sendLog({
+      type: 'loud_warning',
+      title: 'Yuksek ses uyarisi',
+      description: `${name} esik ustunde konusuyor. Sure: ${Math.round(durationMs / 1000)} sn, seviye: ${rms.toFixed(3)} (${formatDb(rms)})`,
+      color: 0xf59e0b
+    });
+  }
+
+  async applyLoudMute(userId, rms, state) {
+    state.muteInFlight = true;
+    state.muteCooldownUntil = Date.now() + this.config.muteCooldownMs;
+
+    try {
+      const member = await this.fetchMember(userId);
+      if (!member || member.user.bot || member.voice.channelId !== this.config.voiceChannelId) return;
+
+      if (this.isExemptMember(member)) {
+        await this.appendAudit('loud_exempt', {
+          userId,
+          name: member.displayName,
+          rms,
+          reason: 'admin_or_exempt_role'
+        });
+        return;
+      }
+
+      if (!member.voice.serverMute) {
+        await member.voice.setMute(true, `Voice Guard: yuksek ses (${rms.toFixed(3)} RMS)`);
+      }
+
+      this.activeMuted.set(userId, {
+        mutedAt: Date.now(),
+        rms,
+        displayName: member.displayName
+      });
+
+      await this.sendLog({
+        type: 'auto_mute',
+        title: 'Otomatik mute atildi',
+        description: `${member.displayName} admin/yetkili rolunde degil ve ses esigini astigi icin server mute atildi.\nSeviye: ${rms.toFixed(3)} (${formatDb(rms)})`,
+        color: 0xef4444
+      });
+
+      if (this.config.autoUnmuteAfterMs > 0) {
+        setTimeout(() => {
+          void this.autoUnmute(userId);
+        }, this.config.autoUnmuteAfterMs).unref?.();
+      }
+    } catch (error) {
+      await this.sendLog({
+        type: 'auto_mute_error',
+        title: 'Mute atilamadi',
+        description: `Kullanici: ${userId}\nHata: ${error.message}`,
+        color: 0xef4444
+      });
+    } finally {
+      state.loudSince = 0;
+      state.muteInFlight = false;
+    }
+  }
+
+  async autoUnmute(userId) {
+    const muted = this.activeMuted.get(userId);
+    if (!muted) return;
+
+    const member = await this.fetchMember(userId).catch(() => null);
+    if (!member?.voice?.channelId || !member.voice.serverMute) {
+      this.activeMuted.delete(userId);
+      return;
+    }
+
+    await member.voice.setMute(false, 'Voice Guard: otomatik unmute');
+    this.activeMuted.delete(userId);
+    await this.sendLog({
+      type: 'auto_unmute',
+      title: 'Otomatik unmute',
+      description: `${member.displayName} icin mute kaldirildi.`,
+      color: 0x4ade80
+    });
+  }
+
+  async fetchMember(userId) {
+    const guild = await this.client.guilds.fetch(this.config.guildId);
+    return guild.members.fetch(userId);
+  }
+
+  clearSubscriptions() {
+    for (const state of this.subscriptions.values()) {
+      state.audioStream.destroy();
+      state.decoder.destroy();
+    }
+    this.subscriptions.clear();
+  }
+
+  async handleVoiceStateUpdate(oldState, newState) {
+    if (newState.guild.id !== this.config.guildId) return;
+
+    if (newState.id === this.client.user.id) {
+      if (newState.channelId && newState.channelId !== this.config.voiceChannelId) {
+        this.scheduleRejoin('bot-moved');
+      }
+      if (!newState.channelId && oldState.channelId === this.config.voiceChannelId) {
+        this.scheduleRejoin('bot-disconnected');
+      }
+      return;
+    }
+
+    const member = newState.member || oldState.member;
+    if (!member || member.user.bot) return;
+
+    const wasInTarget = oldState.channelId === this.config.voiceChannelId;
+    const isInTarget = newState.channelId === this.config.voiceChannelId;
+
+    if (!wasInTarget && isInTarget) {
+      await this.sendLog({
+        type: 'member_joined_voice',
+        title: 'Ses kanalina giris',
+        description: `${member.displayName} hedef ses kanalina girdi.`,
+        color: 0x60a5fa
+      });
+      return;
+    }
+
+    if (wasInTarget && !isInTarget) {
+      await this.sendLog({
+        type: 'member_left_voice',
+        title: 'Ses kanalindan cikis',
+        description: `${member.displayName} hedef ses kanalindan ayrildi.`,
+        color: 0x94a3b8
+      });
+      return;
+    }
+
+    if (!isInTarget) return;
+
+    const changes = [];
+    if (oldState.serverMute !== newState.serverMute) changes.push(`server mute: ${formatOnOff(newState.serverMute)}`);
+    if (oldState.serverDeaf !== newState.serverDeaf) changes.push(`server deaf: ${formatOnOff(newState.serverDeaf)}`);
+    if (oldState.selfMute !== newState.selfMute) changes.push(`self mute: ${formatOnOff(newState.selfMute)}`);
+    if (oldState.selfDeaf !== newState.selfDeaf) changes.push(`self deaf: ${formatOnOff(newState.selfDeaf)}`);
+
+    if (changes.length > 0) {
+      await this.sendLog({
+        type: 'member_voice_state',
+        title: 'Ses durumu degisti',
+        description: `${member.displayName}: ${changes.join(', ')}`,
+        color: 0xa78bfa
+      });
+    }
+  }
+
+  async handleInteraction(interaction) {
+    if (!interaction.isChatInputCommand()) return;
+    if (![PRIMARY_COMMAND, HELP_COMMAND].includes(interaction.commandName)) return;
+
+    if (!this.canManageGuard(interaction)) {
+      await interaction.reply({
+        content: 'Bu komutlari sadece Discord Administrator yetkisi olanlar kullanabilir.',
+        ephemeral: true
+      });
+      return;
+    }
+
+    if (interaction.commandName === HELP_COMMAND) {
+      await this.replyHelp(interaction);
+      return;
+    }
+
+    const subcommand = interaction.options.getSubcommand();
+
+    try {
+      if (subcommand === 'yardim') {
+        await this.replyHelp(interaction);
+        return;
+      }
+
+      if (subcommand === 'durum') {
+        await this.replyStatus(interaction);
+        return;
+      }
+
+      if (subcommand === 'baglan') {
+        await interaction.deferReply({ ephemeral: true });
+        await this.joinTargetVoice('slash-command');
+        await interaction.editReply('Bot hedef ses kanalina baglandi.');
+        return;
+      }
+
+      if (subcommand === 'son10-kaydet') {
+        await this.handleSaveLast10(interaction);
+        return;
+      }
+
+      if (subcommand === 'kayit') {
+        const enabled = interaction.options.getBoolean('aktif', true);
+        this.recorder.setEnabled(enabled);
+        this.settings = await this.settingsStore.set({ recordingEnabled: enabled });
+        await this.sendLog({
+          type: 'recording_toggle',
+          title: 'Kayit tamponu guncellendi',
+          description: `Kayit tamponu: ${enabled ? 'aktif' : 'kapali'}`,
+          color: enabled ? 0x4ade80 : 0x94a3b8
+        });
+        await interaction.reply({ content: `Kayit tamponu ${enabled ? 'acildi' : 'kapatildi'}.`, ephemeral: true });
+        return;
+      }
+
+      if (subcommand === 'ses-esigi') {
+        const value = interaction.options.getNumber('deger', true);
+        this.settings = await this.settingsStore.set({ loudRmsThreshold: value });
+        await this.sendLog({
+          type: 'threshold_changed',
+          title: 'Ses esigi degisti',
+          description: `Yeni RMS esigi: ${value}`,
+          color: 0xd6ad60
+        });
+        await interaction.reply({ content: `Yuksek ses esigi ${value} olarak ayarlandi.`, ephemeral: true });
+        return;
+      }
+
+      if (subcommand === 'susturma-ac') {
+        await this.handleManualUnmute(interaction);
+      }
+    } catch (error) {
+      console.error('[interaction]', error);
+      const message = `Komut calisirken hata olustu: ${error.message}`;
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(message).catch(() => null);
+      } else {
+        await interaction.reply({ content: message, ephemeral: true }).catch(() => null);
+      }
+    }
+  }
+
+  async replyStatus(interaction) {
+    const recorderStats = this.recorder.getStats();
+    const activeLevels = [...this.subscriptions.entries()]
+      .sort((a, b) => b[1].lastRms - a[1].lastRms)
+      .slice(0, 8)
+      .map(([userId, state]) => `<@${userId}> ${state.lastRms.toFixed(3)} (${formatDbValue(state.lastDb)})`)
+      .join('\n') || 'Anlik konusan kullanici yok.';
+
+    const embed = new EmbedBuilder()
+      .setColor(0xd6ad60)
+      .setTitle('Voice Guard Durumu')
+      .addFields(
+        { name: 'Ses kanali', value: `<#${this.config.voiceChannelId}>`, inline: true },
+        { name: 'Baglanti', value: this.connection?.state?.status || 'yok', inline: true },
+        { name: 'Esik', value: String(this.settings.loudRmsThreshold), inline: true },
+        { name: 'Kayit', value: recorderStats.enabled ? 'aktif' : 'kapali', inline: true },
+        { name: 'Tampon', value: `${Math.round(recorderStats.bufferedSeconds / 60)} dk / ${recorderStats.maxMinutes} dk`, inline: true },
+        { name: 'Mute listesi', value: `${this.activeMuted.size} kullanici`, inline: true },
+        { name: 'Anlik seviyeler', value: activeLevels.slice(0, 1024), inline: false }
+      )
+      .setFooter({ text: SIGNATURE })
+      .setTimestamp(new Date());
+
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  async replyHelp(interaction) {
+    const embed = new EmbedBuilder()
+      .setColor(0xd6ad60)
+      .setTitle('CREEP Voice Guard Yardim')
+      .setDescription([
+        `Bot <#${this.config.voiceChannelId}> odasinda sabit kalir, yuksek ses kontrolu yapar ve son ${this.config.maxRecordingMinutes} dakikayi kayit tamponunda tutar.`,
+        'Bu komutlari sadece Discord Administrator yetkisi olanlar kullanabilir.',
+        SIGNATURE
+      ].join('\n'))
+      .addFields(
+        { name: '/koruma durum', value: 'Baglanti, kayit tamponu, esik ve anlik ses seviyelerini gosterir.' },
+        { name: '/koruma baglan', value: 'Botu sabit hedef ses kanalina tekrar baglar.' },
+        { name: '/koruma son10-kaydet dakika:10', value: 'Son kayit tamponunu WAV dosyasi olarak kaydeder.' },
+        { name: '/koruma kayit aktif:true/false', value: 'Son 10 dakika kayit tamponunu acar veya kapatir.' },
+        { name: '/koruma ses-esigi deger:0.18', value: 'Yuksek ses mute esigini ayarlar.' },
+        { name: '/koruma susturma-ac kullanici:@kisi', value: 'Bir kullanicinin server mute durumunu kaldirir.' },
+        { name: '/yardim', value: 'Bu yardim menusunu gosterir.' }
+      )
+      .setFooter({ text: SIGNATURE })
+      .setTimestamp(new Date());
+
+    await interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  async handleSaveLast10(interaction) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const minutes = interaction.options.getInteger('dakika') || this.config.maxRecordingMinutes;
+    const result = await this.recorder.saveLastMinutes(minutes);
+    const content = [
+      `Kayit hazir: ${path.basename(result.filePath)}`,
+      `Sure: ${result.durationSeconds} sn`,
+      `Boyut: ${formatBytes(result.bytes)}`,
+      `Yerel dosya: ${result.filePath}`
+    ].join('\n');
+
+    if (result.bytes <= this.config.maxDiscordUploadBytes) {
+      await interaction.editReply({
+        content,
+        files: [new AttachmentBuilder(result.filePath)]
+      });
+    } else {
+      await interaction.editReply(`${content}\nDosya Discord yukleme sinirinden buyuk oldugu icin sadece yerel kaydedildi.`);
+    }
+
+    await this.sendLog({
+      type: 'recording_saved',
+      title: 'Son kayit dosyaya aktarildi',
+      description: `${interaction.user.tag} son ${minutes} dakikayi kaydetti.\nDosya: ${result.filePath}\nBoyut: ${formatBytes(result.bytes)}`,
+      color: 0x4ade80
+    });
+  }
+
+  async handleManualUnmute(interaction) {
+    await interaction.deferReply({ ephemeral: true });
+    const user = interaction.options.getUser('kullanici', true);
+    const member = await this.fetchMember(user.id);
+
+    if (!member.voice.channelId) {
+      this.activeMuted.delete(user.id);
+      await interaction.editReply(`${member.displayName} su anda ses kanalinda degil.`);
+      return;
+    }
+
+    await member.voice.setMute(false, 'Voice Guard: manuel unmute');
+    this.activeMuted.delete(user.id);
+    await this.sendLog({
+      type: 'manual_unmute',
+      title: 'Manuel unmute',
+      description: `${interaction.user.tag}, ${member.displayName} icin mute kaldirdi.`,
+      color: 0x4ade80
+    });
+    await interaction.editReply(`${member.displayName} unmute edildi.`);
+  }
+
+  canManageGuard(interaction) {
+    if (interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return true;
+    return false;
+  }
+
+  isExemptMember(member) {
+    if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+    return this.config.adminRoleIds.some((roleId) => member.roles.cache.has(roleId));
+  }
+
+  async sendLog({ type, title, description, color = 0xd6ad60, fields = [], files = [] }) {
+    await this.appendAudit(type, { title, description, fields });
+    console.log(`[${type}] ${title}: ${description}`);
+
+    if (!this.config.logChannelId) return;
+
+    const channel = await this.client.channels.fetch(this.config.logChannelId).catch(() => null);
+    if (!channel?.isTextBased()) return;
+
+    const embed = new EmbedBuilder()
+      .setColor(color)
+      .setTitle(title)
+      .setDescription(description.slice(0, 4096))
+      .setFooter({ text: SIGNATURE })
+      .setTimestamp(new Date());
+
+    if (fields.length > 0) {
+      embed.addFields(fields);
+    }
+
+    await channel.send({ embeds: [embed], files }).catch((error) => {
+      console.warn(`[log-channel] Mesaj atilamadi: ${error.message}`);
+    });
+  }
+
+  async appendAudit(type, payload) {
+    const entry = {
+      time: new Date().toISOString(),
+      type,
+      ...payload
+    };
+    await fs.mkdir(path.dirname(this.auditFile), { recursive: true });
+    await fs.appendFile(this.auditFile, `${JSON.stringify(entry)}\n`, 'utf8').catch((error) => {
+      console.warn(`[audit] Yazilamadi: ${error.message}`);
+    });
+  }
+}
+
+function computeRms(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 2) return 0;
+
+  let sumSquares = 0;
+  const samples = Math.floor(buffer.length / 2);
+
+  for (let offset = 0; offset + 1 < buffer.length; offset += 2) {
+    const sample = buffer.readInt16LE(offset) / 32768;
+    sumSquares += sample * sample;
+  }
+
+  return Math.sqrt(sumSquares / samples);
+}
+
+function rmsToDbValue(rms) {
+  if (rms <= 0) return Number.NEGATIVE_INFINITY;
+  return 20 * Math.log10(rms);
+}
+
+function formatDb(rms) {
+  return formatDbValue(rmsToDbValue(rms));
+}
+
+function formatDbValue(value) {
+  if (!Number.isFinite(value)) return '-inf dBFS';
+  return `${value.toFixed(1)} dBFS`;
+}
+
+function formatOnOff(value) {
+  return value ? 'acik' : 'kapali';
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function signedDescription(text) {
+  return `${text} | ${SIGNATURE}`.slice(0, 100);
+}
