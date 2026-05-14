@@ -86,6 +86,7 @@ Kontrol icin:
 Burada `Gelen PCM`, `Gercek ses` ve `Son ses` alanlarina bak.
 
 - `Gelen PCM` 0 ise bot ses paketlerini alamiyor demektir. Botun kanalda self-deaf olmadigindan ve ses kanalini duyabildiginden emin ol.
+- `Dinlenen kisi` 0 ise bot hedef odadaki kullanicilere audio subscription acamamistir; botu `/koruma baglan` ile tekrar baglat veya PM2 restart at.
 - `Gelen PCM` artiyor ama `Gercek ses` 0 ise kanalda gercek ses yoktur veya herkes cok kisik/sessizdir.
 - `Gercek ses` artiyorsa `/koruma son10-kaydet dakika:10` dosyayi sesli cikarmalidir.
 

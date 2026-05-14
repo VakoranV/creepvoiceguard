@@ -240,6 +240,7 @@ export class VoiceGuard {
 
       this.wireConnection(this.connection);
       await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs);
+      await this.refreshVoiceSubscriptions(`join-${reason}`);
 
       await this.sendLog({
         type: 'voice_joined',
@@ -279,10 +280,11 @@ export class VoiceGuard {
   }
 
   wireConnection(connection) {
-    connection.receiver.speaking.on('start', (userId) => this.handleSpeakingStart(userId));
+    connection.receiver.speaking.on('start', (userId) => this.ensureAudioSubscription(userId, 'speaking-start'));
 
     connection.on(VoiceConnectionStatus.Ready, () => {
       console.log('[voice] Baglanti hazir.');
+      void this.refreshVoiceSubscriptions('connection-ready');
     });
 
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
@@ -333,6 +335,7 @@ export class VoiceGuard {
     if (this.healthTimer) return;
     this.healthTimer = setInterval(() => {
       void this.ensureConnected();
+      void this.refreshVoiceSubscriptions('health-loop');
     }, 30000);
     this.healthTimer.unref?.();
   }
@@ -369,19 +372,44 @@ export class VoiceGuard {
     return { guild, channel };
   }
 
-  handleSpeakingStart(userId) {
+  async refreshVoiceSubscriptions(reason = 'manual') {
+    if (!this.connection || this.connection.state.status !== VoiceConnectionStatus.Ready) return;
+
+    const channel = await this.getTargetVoiceChannelFromCacheOrFetch().catch(() => null);
+    if (!channel?.members) return;
+
+    for (const [userId, member] of channel.members.entries()) {
+      if (member.user.bot) continue;
+      this.ensureAudioSubscription(userId, reason);
+    }
+
+    for (const userId of [...this.subscriptions.keys()]) {
+      if (!channel.members.has(userId)) {
+        this.removeAudioSubscription(userId, 'left-target-channel');
+      }
+    }
+  }
+
+  async getTargetVoiceChannelFromCacheOrFetch() {
+    const guild = this.client.guilds.cache.get(this.config.guildId) || await this.client.guilds.fetch(this.config.guildId);
+    return guild.channels.cache.get(this.config.voiceChannelId) || await guild.channels.fetch(this.config.voiceChannelId);
+  }
+
+  ensureAudioSubscription(userId, reason = 'manual') {
     if (!this.connection || userId === this.client.user.id || this.subscriptions.has(userId)) return;
+    if (this.connection.state.status !== VoiceConnectionStatus.Ready) return;
 
     const audioStream = this.connection.receiver.subscribe(userId, {
       end: {
-        behavior: EndBehaviorType.AfterSilence,
-        duration: 1200
+        behavior: EndBehaviorType.Manual
       }
     });
     const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
     const state = {
       audioStream,
       decoder,
+      userId,
+      reason,
       lastRms: 0,
       lastDb: Number.NEGATIVE_INFINITY,
       loudSince: 0,
@@ -395,10 +423,12 @@ export class VoiceGuard {
       startedAt: Date.now(),
       lastOpusAt: 0,
       lastPcmAt: 0,
-      firstPcmLogged: false
+      firstPcmLogged: false,
+      closing: false
     };
 
     this.subscriptions.set(userId, state);
+    console.log(`[audio:subscribe] ${userId} dinleniyor (${reason})`);
     audioStream.on('data', (packet) => {
       state.opusPackets += 1;
       state.lastOpusAt = Date.now();
@@ -425,23 +455,50 @@ export class VoiceGuard {
       }
     });
 
-    const cleanup = () => {
-      if (!this.subscriptions.has(userId)) return;
+    const cleanup = (why) => {
+      const current = this.subscriptions.get(userId);
+      if (current !== state || state.closing) return;
+      state.closing = true;
       this.subscriptions.delete(userId);
       audioStream.destroy();
       decoder.destroy();
+      console.log(`[audio:unsubscribe] ${userId} dinleme kapandi (${why})`);
+
+      if (!this.stopping && this.isUserInTargetChannel(userId)) {
+        setTimeout(() => {
+          this.ensureAudioSubscription(userId, `resubscribe-${why}`);
+        }, 1500).unref?.();
+      }
     };
 
-    audioStream.once('end', cleanup);
-    audioStream.once('close', cleanup);
+    state.cleanup = cleanup;
+
+    audioStream.once('end', () => cleanup('stream-end'));
+    audioStream.once('close', () => cleanup('stream-close'));
     audioStream.once('error', (error) => {
       console.warn(`[audio:${userId}] ${error.message}`);
-      cleanup();
+      cleanup('stream-error');
     });
     decoder.once('error', (error) => {
       console.warn(`[decoder:${userId}] ${error.message}`);
-      cleanup();
+      cleanup('decoder-error');
     });
+  }
+
+  removeAudioSubscription(userId, reason = 'manual') {
+    const state = this.subscriptions.get(userId);
+    if (!state) return;
+    state.closing = true;
+    this.subscriptions.delete(userId);
+    state.audioStream.destroy();
+    state.decoder.destroy();
+    console.log(`[audio:unsubscribe] ${userId} dinleme kapandi (${reason})`);
+  }
+
+  isUserInTargetChannel(userId) {
+    const guild = this.client.guilds.cache.get(this.config.guildId);
+    const member = guild?.members.cache.get(userId);
+    return member?.voice?.channelId === this.config.voiceChannelId;
   }
 
   processVolume(userId, pcm) {
@@ -603,6 +660,7 @@ export class VoiceGuard {
     const isInTarget = newState.channelId === this.config.voiceChannelId;
 
     if (!wasInTarget && isInTarget) {
+      this.ensureAudioSubscription(member.id, 'member-joined-target');
       await this.sendLog({
         type: 'member_joined_voice',
         title: 'Ses kanalina giris',
@@ -613,6 +671,7 @@ export class VoiceGuard {
     }
 
     if (wasInTarget && !isInTarget) {
+      this.removeAudioSubscription(member.id, 'member-left-target');
       await this.sendLog({
         type: 'member_left_voice',
         title: 'Ses kanalindan cikis',
@@ -623,6 +682,8 @@ export class VoiceGuard {
     }
 
     if (!isInTarget) return;
+
+    this.ensureAudioSubscription(member.id, 'voice-state-update');
 
     const changes = [];
     if (oldState.serverMute !== newState.serverMute) changes.push(`server mute: ${formatOnOff(newState.serverMute)}`);
@@ -732,7 +793,7 @@ export class VoiceGuard {
     const activeLevels = [...this.subscriptions.entries()]
       .sort((a, b) => b[1].lastRms - a[1].lastRms)
       .slice(0, 8)
-      .map(([userId, state]) => `<@${userId}> ${state.lastRms.toFixed(3)} (${formatDbValue(state.lastDb)}) | PCM: ${state.pcmChunks}`)
+      .map(([userId, state]) => `<@${userId}> ${state.lastRms.toFixed(3)} (${formatDbValue(state.lastDb)}) | Opus: ${state.opusPackets} | PCM: ${state.pcmChunks}`)
       .join('\n') || 'Anlik konusan kullanici yok.';
 
     const embed = new EmbedBuilder()
@@ -744,6 +805,7 @@ export class VoiceGuard {
         { name: 'Esik', value: String(this.settings.loudRmsThreshold), inline: true },
         { name: 'Kayit', value: recorderStats.enabled ? 'aktif' : 'kapali', inline: true },
         { name: 'Tampon', value: `${Math.round(recorderStats.bufferedSeconds / 60)} dk / ${recorderStats.maxMinutes} dk`, inline: true },
+        { name: 'Dinlenen kisi', value: `${this.subscriptions.size} kullanici`, inline: true },
         { name: 'Mute listesi', value: `${this.activeMuted.size} kullanici`, inline: true },
         { name: 'Gelen PCM', value: `${formatBytes(recorderStats.totalPcmBytes)} / ${recorderStats.totalInputChunks} parca`, inline: true },
         { name: 'Gercek ses', value: `${recorderStats.audioSeconds} sn | peak ${recorderStats.peakRms.toFixed(3)}`, inline: true },
@@ -784,7 +846,30 @@ export class VoiceGuard {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const minutes = interaction.options.getInteger('dakika') || this.config.maxRecordingMinutes;
-    const result = await this.recorder.saveLastMinutes(minutes);
+    const result = await this.recorder.saveLastMinutes(minutes).catch(async (error) => {
+      const recorderStats = this.recorder.getStats();
+      const message = [
+        `Kayit alinamadi: ${error.message}`,
+        '',
+        `Dinlenen kisi: ${this.subscriptions.size}`,
+        `Gelen PCM: ${formatBytes(recorderStats.totalPcmBytes)} / ${recorderStats.totalInputChunks} parca`,
+        `Gercek ses: ${recorderStats.audioSeconds} sn`,
+        '',
+        'Birisi hedef odada konusurken `/koruma durum` ile Opus/PCM sayaclarina bak.'
+      ].join('\n');
+
+      await interaction.editReply(message);
+      await this.sendLog({
+        type: 'recording_empty',
+        title: 'Kayit alinamadi',
+        description: message,
+        color: 0xf59e0b
+      });
+      return null;
+    });
+
+    if (!result) return;
+
     const content = [
       `Kayit hazir: ${path.basename(result.filePath)}`,
       `Sure: ${result.durationSeconds} sn`,
