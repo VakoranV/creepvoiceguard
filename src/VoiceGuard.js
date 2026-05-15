@@ -43,6 +43,8 @@ export class VoiceGuard {
     this.lastBotServerDeaf = false;
     this.lastBotSelfDeaf = false;
     this.lastJoinFailure = '';
+    this.lastVoiceErrorMessage = '';
+    this.lastVoiceErrorAt = 0;
     this.targetVoiceUsers = new Map();
     this.wiredConnections = new WeakSet();
     this.receiverDebug = {
@@ -269,12 +271,27 @@ export class VoiceGuard {
       });
 
       this.wireConnection(this.connection);
-      await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs).catch((error) => {
-        this.lastJoinFailure = normalizeErrorMessage(error);
-        console.warn(`[voice:join-wait] ${this.lastJoinFailure} | baglanti korunuyor, cik-gir yapilmiyor`);
-      });
+      let becameReady = false;
+      await entersState(this.connection, VoiceConnectionStatus.Ready, this.config.voiceJoinTimeoutMs)
+        .then(() => {
+          becameReady = true;
+        })
+        .catch((error) => {
+          this.lastJoinFailure = normalizeErrorMessage(error);
+          console.warn(`[voice:join-wait] ${this.lastJoinFailure} | baglanti korunuyor, cik-gir yapilmiyor`);
+        });
       await this.ensureBotCanHear('join-ready');
       await this.refreshVoiceSubscriptions(`join-${reason}`);
+
+      if (!becameReady || this.connection.state.status !== VoiceConnectionStatus.Ready) {
+        await this.sendLog({
+          type: 'voice_join_pending',
+          title: 'Ses baglantisi henuz hazir degil',
+          description: `Hedef kanal: ${channel.name} (${channel.id})\nSebep: ${reason}\nDurum: ${this.connection.state.status}\nSon hata: ${this.lastJoinFailure || 'yok'}`,
+          color: 0xf59e0b
+        });
+        return this.connection;
+      }
 
       await this.sendLog({
         type: 'voice_joined',
@@ -377,6 +394,10 @@ export class VoiceGuard {
         return;
       }
 
+      if (!this.shouldReportVoiceError(error.message)) {
+        return;
+      }
+
       console.error('[voice:error]', error);
       void this.sendLog({
         type: 'voice_error',
@@ -452,6 +473,14 @@ export class VoiceGuard {
       throw new Error('VOICE_CHANNEL_ID bir ses kanali degil veya bot kanali goremiyor.');
     }
     return { guild, channel };
+  }
+
+  shouldReportVoiceError(message) {
+    const now = Date.now();
+    const isRepeat = this.lastVoiceErrorMessage === message && now - this.lastVoiceErrorAt < 30000;
+    this.lastVoiceErrorMessage = message;
+    this.lastVoiceErrorAt = now;
+    return !isRepeat;
   }
 
   async refreshVoiceSubscriptions(reason = 'manual') {
