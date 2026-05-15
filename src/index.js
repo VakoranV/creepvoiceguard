@@ -1,6 +1,9 @@
 import { Client, GatewayIntentBits } from 'discord.js';
+import { generateDependencyReport, version as voiceVersion } from '@discordjs/voice';
 import { config, getMissingConfig } from './config.js';
 import { VoiceGuard } from './VoiceGuard.js';
+
+assertSupportedNodeVersion();
 
 const missing = getMissingConfig();
 
@@ -19,7 +22,9 @@ const client = new Client({
 
 const guard = new VoiceGuard(client, config);
 
-console.log('[build] creep-voiceguard v1.0.5 | non-privileged-voice-intents aktif');
+console.log('[build] creep-voiceguard v1.0.6 | dave-voice-receiver aktif');
+console.log(`[voice:version] @discordjs/voice ${voiceVersion}`);
+console.log(generateDependencyReport());
 
 guard.start().catch((error) => {
   console.error('[fatal]', error);
@@ -71,4 +76,13 @@ function isExpectedAbortError(error) {
     error.cause?.name === 'AbortError' ||
     error.cause?.code === 'ABORT_ERR'
   );
+}
+
+function assertSupportedNodeVersion() {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const supported = major > 22 || (major === 22 && minor >= 12);
+  if (supported) return;
+
+  console.error(`Node.js ${process.versions.node} algilandi. Bu surum icin en az Node.js 22.12.0 gerekir.`);
+  process.exit(1);
 }

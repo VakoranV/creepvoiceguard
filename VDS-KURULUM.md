@@ -21,7 +21,7 @@ Lokal klasorde bunlar olsun:
 
 Windows VDS'e Uzak Masaustu ile gir.
 
-Node.js LTS kur:
+Node.js `22.12.0` veya daha yeni bir surum kur:
 
 1. https://nodejs.org adresinden LTS surumunu indir.
 2. Kurulumda `Add to PATH` secili kalsin.
@@ -96,7 +96,7 @@ SSH ile VDS'e gir:
 ssh root@SUNUCU_IP
 ```
 
-Node.js kur:
+Node.js `22.12.0` veya daha yeni bir surum kur:
 
 ```bash
 curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
@@ -180,7 +180,7 @@ Restarttan sonra logda yeni surumun calistigini kontrol et:
 pm2 logs creep-voiceguard
 ```
 
-Yeni kayit duzeltmesi geldiyse `/koruma durum` komutunda `Gelen PCM`, `Gercek ses` ve `Son ses` alanlarini gorursun. Logda `ABORT_ERR` gorursen bot artik kapanmamali; `Ses kanalina baglanamadi` diye yazip 5 saniye sonra yeniden denemeli.
+Yeni ses altyapisi geldiyse acilista logda `v1.0.6 | dave-voice-receiver aktif`, `@discordjs/voice 0.19.x` ve `DAVE Libraries` satirlarini gorursun. `/koruma durum` komutunda `Gelen PCM`, `Gercek ses` ve `Son ses` alanlari konusma sirasinda artmalidir. Logda `ABORT_ERR` gorursen bot hedef odadaysa kendi kendine cik-gir yapmamali.
 
 Botu odadan atarsan veya baska odaya tasirsan yine ayni hedef odaya geri doner. Bu davranis icin botun hedef ses kanalinda `Connect`, `Speak` ve kanali gorme izni olmali.
 

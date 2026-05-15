@@ -264,7 +264,8 @@ export class VoiceGuard {
         channelId: channel.id,
         adapterCreator: guild.voiceAdapterCreator,
         selfDeaf: false,
-        selfMute: false
+        selfMute: false,
+        daveEncryption: true
       });
 
       this.wireConnection(this.connection);
@@ -278,7 +279,7 @@ export class VoiceGuard {
       await this.sendLog({
         type: 'voice_joined',
         title: 'Ses kanalina baglandi',
-        description: `Hedef kanal: ${channel.name} (${channel.id})\nSebep: ${reason}`,
+        description: `Hedef kanal: ${channel.name} (${channel.id})\nSebep: ${reason}\nDAVE: ${this.connection.voicePrivacyCode ? 'aktif' : 'pasif'}`,
         color: 0x4ade80
       });
 
@@ -991,6 +992,7 @@ export class VoiceGuard {
     await this.refreshVoiceSubscriptions('status-command');
 
     const recorderStats = this.recorder.getStats();
+    const daveState = this.connection?.voicePrivacyCode ? 'aktif' : 'pasif';
     const activeLevels = [...this.subscriptions.entries()]
       .sort((a, b) => b[1].lastRms - a[1].lastRms)
       .slice(0, 8)
@@ -1008,6 +1010,7 @@ export class VoiceGuard {
         { name: 'Ses kanali', value: `<#${this.config.voiceChannelId}>`, inline: true },
         { name: 'Botun bulundugu oda', value: this.lastBotVoiceChannelId ? `<#${this.lastBotVoiceChannelId}>` : 'ses kanalinda gorunmuyor', inline: true },
         { name: 'Baglanti', value: this.connection?.state?.status || 'yok', inline: true },
+        { name: 'DAVE', value: daveState, inline: true },
         { name: 'Bot deaf', value: `server: ${formatOnOff(this.lastBotServerDeaf)} | self: ${formatOnOff(this.lastBotSelfDeaf)}`, inline: true },
         { name: 'Esik', value: String(this.settings.loudRmsThreshold), inline: true },
         { name: 'Kayit', value: recorderStats.enabled ? 'aktif' : 'kapali', inline: true },

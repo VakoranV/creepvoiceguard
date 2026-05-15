@@ -16,19 +16,21 @@ Discord ses kanali icin voice guard botu:
 
 ## Kurulum
 
-1. Paketleri kur:
+1. Node.js `22.12.0` veya daha yeni bir surum kur.
+
+2. Paketleri kur:
 
 ```powershell
 npm install
 ```
 
-2. `.env.example` dosyasini `.env` olarak kopyala ve doldur:
+3. `.env.example` dosyasini `.env` olarak kopyala ve doldur:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-3. Discord Developer Portal'da bot icin sunucuya su izinleri ver:
+4. Discord Developer Portal'da bot icin sunucuya su izinleri ver:
 
 - View Channels
 - Connect
@@ -41,7 +43,9 @@ Copy-Item .env.example .env
 
 Bu bot icin Developer Portal > Bot altinda `Server Members Intent`, `Message Content Intent` veya `Presence Intent` acman gerekmez. Bot davet linkinde scope olarak `bot` ve `applications.commands`, izin olarak `Administrator` yeterlidir.
 
-4. Botu baslat:
+Guncel ses altyapisi `@discordjs/voice 0.19.x` hattini kullanir ve Discord'un DAVE sifreli ses kanallari icin gereken kutuphaneleri otomatik kurar.
+
+5. Botu baslat:
 
 ```powershell
 npm start
