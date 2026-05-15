@@ -41,6 +41,7 @@ export const config = Object.freeze({
   loudResetRatio: parseNumber(process.env.LOUD_RESET_RATIO, 0.72, { min: 0.1, max: 0.95 }),
   muteCooldownMs: parseNumber(process.env.MUTE_COOLDOWN_MS, 120000, { min: 1000 }),
   voiceJoinTimeoutMs: parseNumber(process.env.VOICE_JOIN_TIMEOUT_MS, 45000, { min: 5000, max: 120000 }),
+  voiceDebug: parseBool(process.env.VOICE_DEBUG, true),
   autoUnmuteAfterMs: parseNumber(process.env.AUTO_UNMUTE_AFTER_MS, 0, { min: 0 }),
   recordingEnabled: parseBool(process.env.RECORDING_ENABLED, true),
   maxRecordingMinutes: parseNumber(process.env.MAX_RECORDING_MINUTES, 10, { min: 1, max: 10 }),

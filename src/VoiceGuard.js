@@ -267,7 +267,8 @@ export class VoiceGuard {
         adapterCreator: guild.voiceAdapterCreator,
         selfDeaf: false,
         selfMute: false,
-        daveEncryption: true
+        daveEncryption: true,
+        debug: this.config.voiceDebug
       });
 
       this.wireConnection(this.connection);
@@ -358,6 +359,13 @@ export class VoiceGuard {
     connection.on(VoiceConnectionStatus.Ready, () => {
       console.log('[voice] Baglanti hazir.');
       void this.refreshVoiceSubscriptions('connection-ready');
+    });
+    connection.on('debug', (message) => {
+      if (!this.config.voiceDebug) return;
+      console.log(`[voice:debug] ${message}`);
+    });
+    connection.on('stateChange', (oldState, newState) => {
+      console.log(`[voice:state] ${oldState.status} -> ${newState.status}`);
     });
 
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
