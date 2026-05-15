@@ -98,9 +98,7 @@ export class VoiceGuard {
     this.client.on(Events.VoiceStateUpdate, (oldState, newState) => this.handleVoiceStateUpdate(oldState, newState));
     this.client.on(Events.Error, (error) => {
       if (isExpectedAbortError(error)) {
-        console.warn(`[discord:voice-timeout] ${normalizeErrorMessage(error)} | tekrar denenecek`);
-        void this.appendAudit('discord_voice_timeout', { message: normalizeErrorMessage(error) });
-        this.scheduleRejoin('discord-abort-error');
+        void this.handleRecoverableVoiceTimeout('discord', error);
         return;
       }
 
@@ -374,9 +372,7 @@ export class VoiceGuard {
 
     connection.on('error', (error) => {
       if (isExpectedAbortError(error)) {
-        console.warn(`[voice:timeout] ${normalizeErrorMessage(error)} | tekrar denenecek`);
-        void this.appendAudit('voice_timeout', { message: normalizeErrorMessage(error) });
-        this.scheduleRejoin('voice-abort-error');
+        void this.handleRecoverableVoiceTimeout('voice', error);
         return;
       }
 
@@ -431,6 +427,21 @@ export class VoiceGuard {
       void this.safeJoinTargetVoice(reason);
     }, 5000);
     this.rejoinTimer.unref?.();
+  }
+
+  async handleRecoverableVoiceTimeout(source, error) {
+    const message = normalizeErrorMessage(error);
+    const auditType = source === 'discord' ? 'discord_voice_timeout' : 'voice_timeout';
+    console.warn(`[${source}:voice-timeout] ${message} | baglanti durumu kontrol ediliyor`);
+    await this.appendAudit(auditType, { message });
+
+    if (await this.isBotInTargetChannel()) {
+      await this.ensureBotCanHear(`${source}-abort-in-target`);
+      await this.refreshVoiceSubscriptions(`${source}-abort-in-target`);
+      return;
+    }
+
+    this.scheduleRejoin(`${source}-abort-error`);
   }
 
   async fetchTargetVoiceChannel() {

@@ -39,7 +39,7 @@ Copy-Item .env.example .env
 - Embed Links
 - Attach Files
 
-Developer Portal > Bot > Privileged Gateway Intents kisminda `Server Members Intent` acik olmali. `Message Content Intent` ve `Presence Intent` gerekmez. Bot davet linkinde scope olarak `bot` ve `applications.commands`, izin olarak `Administrator` yeterlidir.
+Bu bot icin Developer Portal > Bot altinda `Server Members Intent`, `Message Content Intent` veya `Presence Intent` acman gerekmez. Bot davet linkinde scope olarak `bot` ve `applications.commands`, izin olarak `Administrator` yeterlidir.
 
 4. Botu baslat:
 
@@ -90,7 +90,7 @@ Burada `Gelen PCM`, `Gercek ses` ve `Son ses` alanlarina bak.
 
 - `Gelen PCM` 0 ise bot ses paketlerini alamiyor demektir. Botun kanalda self-deaf olmadigindan ve ses kanalini duyabildiginden emin ol.
 - `Dinlenen kisi` 0 ise bot hedef odadaki kullanicilere audio subscription acamamistir; botu `/koruma baglan` ile tekrar baglat veya PM2 restart at.
-- `Oda ses state` 0 ise bot Discord'dan hedef odadaki voice state bilgisini alamiyordur; Developer Portal'da `Server Members Intent` acik mi ve bot dogru ses odasinda mi kontrol et.
+- `Oda ses state` 0 ise bot hedef odada kullanici gormuyordur; botun dogru ses odasinda oldugunu ve kullanicilarin gercekten o odada bulundugunu kontrol et.
 - `Gelen PCM` artiyor ama `Gercek ses` 0 ise kanalda gercek ses yoktur veya herkes cok kisik/sessizdir.
 - `Gercek ses` artiyorsa `/koruma son10-kaydet dakika:10` dosyayi sesli cikarmalidir.
 

@@ -221,7 +221,7 @@ Botun sunucuda su izinleri olmali:
 
 Komutlari sadece Discord `Administrator` yetkisi olanlar kullanabilir.
 
-Developer Portal > Bot > Privileged Gateway Intents kisminda `Server Members Intent` acik olmali. `Message Content Intent` gerekmez. Bot davet linkinde `bot` ve `applications.commands` scope'lari olsun; izin olarak `Administrator` secmen yeterli.
+Bu bot icin Developer Portal > Bot altinda `Server Members Intent`, `Message Content Intent` veya `Presence Intent` acman gerekmez. Bot davet linkinde `bot` ve `applications.commands` scope'lari olsun; izin olarak `Administrator` secmen yeterli.
 
 ## 7. Kayit Uyarisi
 
