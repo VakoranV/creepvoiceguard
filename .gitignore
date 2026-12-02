@@ -4,3 +4,5 @@ data/settings.json
 logs/*.jsonl
 recordings/*.wav
 npm-debug.log*
+.env.*
+!.env.example
